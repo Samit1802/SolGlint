@@ -21,7 +21,7 @@ import { Login, SolarCleanLogo } from "./Login";
 import { SolarBootSequence } from "./SolarBootSequence";
 import { ScrollProgressBar } from "./ScrollReveal";
 import { useScrollProgressAndParallax } from "./useScrollProgress";
-import { SoffitBackground } from "./SoffitBackground";
+import { GoldenHourBackdrop } from "./GoldenHourBackdrop";
 import { SolarSpectacle, SolarTicker } from "./SolarSpectacle";
 
 const API_BASE = import.meta.env.VITE_API_BASE || (import.meta.env.DEV ? "" : "http://127.0.0.1:8000");
@@ -939,7 +939,7 @@ export default function App() {
 
   return (
     <div className="bento-app-shell relative">
-      <SoffitBackground />
+      <GoldenHourBackdrop />
       <SolarSpectacle />
       <ScrollProgressBar progress={progress} />
       {showPlantSyncOverlay && (

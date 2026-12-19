@@ -2078,8 +2078,7 @@ main.wrap {
   width: 100%;
   background:
     radial-gradient(circle at 88% 8%, rgba(245, 158, 11, 0.1) 0%, transparent 45%),
-    radial-gradient(circle at 12% 90%, rgba(45, 212, 191, 0.05) 0%, transparent 42%),
-    linear-gradient(180deg, #0c0e12 0%, #0a0c10 60%, #090b0e 100%);
+    linear-gradient(180deg, #dcebf5 0%, #f3e8d5 46%, #e9dcc6 100%);
   color: #f8fafc;
 }
 .bento-topbar {
@@ -4761,157 +4760,87 @@ main.wrap {
   --sp-green: #34d399;
   isolation: isolate;
 }
-.bento-app-shell > #gl {
-  opacity: 0.68;
-  filter: saturate(1.16) brightness(0.92);
-}
-
 /* ── Fixed ambient layer ──────────────────────────────── */
+/* The dark shader/particle stack is gone — one restrained pointer
+   tracker remains so cards keep their glints over the bright photo. */
 .bento-app-shell .sp-fx {
   position: fixed;
   inset: 0;
   z-index: 1;
   pointer-events: none;
-  overflow: hidden;
 }
-.bento-app-shell .sp-ambient {
+
+/* =========================================================
+   GOLDEN HOUR BACKDROP — photographic dawn treatment
+   Replaces the dark WebGL shader + particles entirely.
+   Light, atmospheric, editorial: a real solar-array photo
+   dissolved into warm aerial haze behind the dashboard.
+   ========================================================= */
+@keyframes gh-sun-breathe {
+  0%, 100% { transform: scale(1) translate3d(0, 0, 0); }
+  50% { transform: scale(1.06) translate3d(-10px, 6px, 0); }
+}
+@keyframes gh-slow-pan {
+  from { transform: translate3d(calc(var(--gh-nx, 0) * -18px), calc(var(--gh-scroll, 0px) * -0.03 + var(--gh-ny, 0) * -10px), 0) scale(1.05); }
+  to { transform: translate3d(calc(var(--gh-nx, 0) * -18px + 26px), calc(var(--gh-scroll, 0px) * -0.03 + var(--gh-ny, 0) * -10px), 0) scale(1.09); }
+}
+.bento-app-shell .gh-fx {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background:
+    radial-gradient(120% 90% at 82% 8%, #fff3d9 0%, transparent 55%),
+    linear-gradient(180deg, #dcebf5 0%, #f3e8d5 46%, #e9dcc6 100%);
+}
+.bento-app-shell .gh-photo {
+  position: absolute;
+  inset: -4%;
+  width: 108%;
+  height: 108%;
+  object-fit: cover;
+  object-position: 50% 38%;
+  filter: saturate(1.12) brightness(1.12) contrast(0.94);
+  animation: gh-slow-pan 55s ease-in-out infinite alternate;
+  will-change: transform;
+}
+.bento-app-shell .gh-sun {
+  position: absolute;
+  top: -28vh;
+  right: -12vw;
+  width: 62vmax;
+  height: 62vmax;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(255, 214, 130, 0.5) 0%, rgba(255, 196, 110, 0.22) 34%, transparent 68%);
+  mix-blend-mode: screen;
+  animation: gh-sun-breathe 14s ease-in-out infinite;
+  will-change: transform;
+}
+.bento-app-shell .gh-haze {
   position: absolute;
   inset: 0;
   background:
-    radial-gradient(circle at var(--sp-mx, 86%) var(--sp-my, 14%), rgba(245, 185, 66, 0.12), transparent 34%),
-    radial-gradient(1200px 720px at 88% -12%, rgba(245, 158, 11, 0.2), transparent 62%),
-    radial-gradient(900px 660px at 4% 112%, rgba(45, 212, 191, 0.11), transparent 58%),
-    linear-gradient(180deg, rgba(5, 7, 11, 0.6) 0%, rgba(5, 7, 11, 0.32) 34%, rgba(5, 7, 11, 0.72) 100%);
+    linear-gradient(180deg,
+      rgba(226, 238, 250, 0.55) 0%,
+      rgba(240, 234, 220, 0.12) 30%,
+      rgba(246, 238, 224, 0.22) 58%,
+      rgba(238, 228, 208, 0.5) 82%,
+      rgba(232, 220, 196, 0.64) 100%),
+    radial-gradient(130% 80% at 50% 42%, transparent 52%, rgba(120, 92, 52, 0.14) 100%);
 }
-.bento-app-shell .sp-aurora {
-  position: absolute;
-  border-radius: 50%;
-  pointer-events: none;
-  will-change: transform;
-}
-.bento-app-shell .sp-aurora-a {
-  width: 78vw;
-  height: 78vw;
-  min-width: 760px;
-  min-height: 760px;
-  top: -46vw;
-  right: -28vw;
-  background: radial-gradient(circle, rgba(245, 158, 11, 0.34) 0%, rgba(242, 116, 87, 0.16) 34%, rgba(245, 185, 66, 0.04) 52%, transparent 70%);
-  animation: sp-aurora-a 19s ease-in-out infinite alternate;
-}
-.bento-app-shell .sp-aurora-b {
-  width: 64vw;
-  height: 64vw;
-  min-width: 640px;
-  min-height: 640px;
-  bottom: -42vw;
-  left: -24vw;
-  background: radial-gradient(circle, rgba(45, 212, 191, 0.22) 0%, rgba(56, 189, 248, 0.08) 38%, transparent 68%);
-  animation: sp-aurora-b 24s ease-in-out infinite alternate;
-}
-.bento-app-shell .sp-grid {
-  position: absolute;
-  left: -18%;
-  right: -18%;
-  bottom: -6%;
-  height: 44vh;
-  background-image:
-    linear-gradient(rgba(245, 185, 66, 0.22) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(245, 185, 66, 0.22) 1px, transparent 1px);
-  background-size: 64px 46px;
-  opacity: 0.22;
-  transform: perspective(620px) rotateX(66deg);
-  transform-origin: 50% 100%;
-  -webkit-mask-image: linear-gradient(to top, rgba(0, 0, 0, 0.85), transparent 88%);
-  mask-image: linear-gradient(to top, rgba(0, 0, 0, 0.85), transparent 88%);
-  animation: sp-grid-flow 7s linear infinite;
-  will-change: background-position;
-}
-.bento-app-shell .sp-orbit {
-  position: absolute;
-  border-radius: 50%;
-  border: 1px solid rgba(245, 185, 66, 0.16);
-  pointer-events: none;
-  will-change: transform;
-}
-.bento-app-shell .sp-orbit-a {
-  width: 680px;
-  height: 680px;
-  top: -350px;
-  right: -170px;
-  animation: sp-spin 54s linear infinite;
-}
-.bento-app-shell .sp-orbit-a::before {
-  content: "";
-  position: absolute;
-  inset: 11%;
-  border-radius: 50%;
-  border: 1px dashed rgba(245, 185, 66, 0.22);
-}
-.bento-app-shell .sp-orbit-a::after {
-  content: "";
-  position: absolute;
-  inset: 25%;
-  border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-}
-.bento-app-shell .sp-orbit-a i {
-  position: absolute;
-  border-radius: 50%;
-}
-.bento-app-shell .sp-orbit-a i:nth-child(1) {
-  width: 10px;
-  height: 10px;
-  top: -5px;
-  left: calc(50% - 5px);
-  background: #fcd34d;
-  box-shadow: 0 0 20px rgba(252, 211, 77, 0.95), 0 0 44px rgba(245, 158, 11, 0.55);
-}
-.bento-app-shell .sp-orbit-a i:nth-child(2) {
-  width: 6px;
-  height: 6px;
-  top: 50%;
-  right: -3px;
-  background: #2dd4bf;
-  box-shadow: 0 0 16px rgba(45, 212, 191, 0.9);
-}
-.bento-app-shell .sp-orbit-b {
-  width: 460px;
-  height: 460px;
-  bottom: -280px;
-  left: -150px;
-  border-color: rgba(45, 212, 191, 0.18);
-  box-shadow: inset 0 0 80px rgba(45, 212, 191, 0.05);
-  animation: sp-spin-rev 46s linear infinite;
-}
-.bento-app-shell .sp-orbit-b::before {
-  content: "";
-  position: absolute;
-  inset: 18%;
-  border-radius: 50%;
-  border: 1px dashed rgba(45, 212, 191, 0.2);
-}
-.bento-app-shell .sp-orbit-b i {
-  position: absolute;
-  width: 7px;
-  height: 7px;
-  top: -3.5px;
-  left: calc(50% - 3.5px);
-  border-radius: 50%;
-  background: #5eead4;
-  box-shadow: 0 0 18px rgba(45, 212, 191, 0.9);
-}
-.bento-app-shell .sp-particles {
+.bento-app-shell .gh-grain {
   position: absolute;
   inset: 0;
-  width: 100%;
-  height: 100%;
-  opacity: 0.82;
+  opacity: 0.05;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
 }
-.bento-app-shell .sp-vignette {
-  position: absolute;
-  inset: 0;
-  background: radial-gradient(ellipse at 50% 40%, transparent 45%, rgba(0, 0, 0, 0.45) 100%);
+@media (prefers-reduced-motion: reduce) {
+  .bento-app-shell .gh-photo,
+  .bento-app-shell .gh-sun { animation: none; }
+  .bento-app-shell .gh-photo {
+    transform: translate3d(0, calc(var(--gh-scroll, 0px) * -0.03), 0) scale(1.06);
+  }
 }
 
 /* ── Live telemetry ticker ────────────────────────────── */
@@ -5157,6 +5086,46 @@ main.wrap {
 .bento-app-shell .da-head-title {
   text-shadow: 0 2px 30px rgba(0, 0, 0, 0.45);
 }
+.bento-app-shell .da-head-sub {
+  color: #e5edf5;
+  text-shadow: 0 1px 14px rgba(20, 14, 6, 0.5);
+}
+.bento-app-shell .da-head-eyebrowtext { color: rgba(238, 222, 190, 0.85); }
+.bento-app-shell .da-chip {
+  background: rgba(255, 248, 230, 0.14);
+  border-color: rgba(255, 230, 180, 0.3);
+  color: #fdf3df;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+/* Header scrim: the bright dawn photo needs a warm local shade so the
+   white editorial headers stay readable (and premium, not washed out). */
+.bento-app-shell .da-head::before {
+  content: "";
+  position: absolute;
+  inset: -70px -14% -40px -8%;
+  z-index: -1;
+  background:
+    radial-gradient(58% 78% at 30% 46%, rgba(26, 18, 8, 0.46) 0%, rgba(26, 18, 8, 0.3) 46%, transparent 78%);
+  pointer-events: none;
+}
+.bento-app-shell .da-head::after {
+  content: "";
+  position: absolute;
+  right: -4%;
+  top: -90px;
+  width: min(420px, 46vw);
+  height: 340px;
+  border-radius: 50%;
+  border: 1px solid rgba(245, 185, 66, 0.16);
+  background:
+    repeating-radial-gradient(circle at 50% 50%, transparent 0 34px, rgba(245, 185, 66, 0.07) 35px 36px),
+    radial-gradient(circle at 50% 50%, rgba(245, 185, 66, 0.08), transparent 64%);
+  opacity: 0.7;
+  pointer-events: none;
+  animation: sp-breathe 9s ease-in-out infinite reverse;
+}
 .bento-app-shell .da-grad {
   background-image: linear-gradient(92deg, #fde68a 0%, #f5b942 30%, #fb923c 55%, #fde68a 80%, #f5b942 100%);
   background-size: 220% auto;
@@ -5194,18 +5163,18 @@ main.wrap {
   opacity: 0.95;
 }
 .bento-app-shell .ov2-hero-img {
-  opacity: 0.84;
+  opacity: 0.6;
   scale: 1.07;
-  transform: translate3d(0, calc(var(--sp-scroll, 0) * -0.035px), 0);
+  transform: translate3d(0, calc(var(--gh-scroll, 0px) * -0.035), 0);
   animation: sp-kenburns 24s ease-in-out infinite alternate;
   will-change: scale, transform;
-  filter: saturate(1.08) contrast(1.04);
+  filter: saturate(1.05) contrast(1.02) brightness(1.04);
 }
 .bento-app-shell .ov2-hero-shade {
   z-index: 1;
   background:
-    linear-gradient(100deg, rgba(7, 9, 13, 0.95) 22%, rgba(7, 9, 13, 0.76) 54%, rgba(20, 13, 4, 0.26) 100%),
-    linear-gradient(180deg, rgba(7, 9, 13, 0.16) 0%, transparent 38%, rgba(7, 9, 13, 0.88) 100%);
+    linear-gradient(100deg, rgba(20, 14, 6, 0.82) 20%, rgba(24, 16, 7, 0.62) 54%, rgba(30, 20, 8, 0.28) 100%),
+    linear-gradient(180deg, rgba(20, 14, 6, 0.12) 0%, transparent 38%, rgba(20, 14, 6, 0.78) 100%);
 }
 .bento-app-shell .ov2-hero-aura {
   position: absolute;
@@ -5722,12 +5691,14 @@ main.wrap {
   transition: background-color 0.18s ease, box-shadow 0.18s ease;
 }
 
-/* Footer glow line */
+/* Footer on the bright ground */
 .bento-app-shell > main > footer {
-  border-top-color: rgba(255, 255, 255, 0.12);
-  background: linear-gradient(90deg, transparent, rgba(245, 185, 66, 0.05), transparent);
+  border-top-color: rgba(120, 84, 30, 0.22);
+  background: linear-gradient(90deg, transparent, rgba(255, 244, 214, 0.28), transparent);
   border-radius: 12px;
+  color: #5d4630;
 }
+.bento-app-shell > main > footer * { color: inherit; }
 
 /* ── Responsive tuning ────────────────────────────────── */
 @media (max-width: 760px) {
