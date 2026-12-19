@@ -4793,18 +4793,19 @@ main.wrap {
   overflow: hidden;
   background:
     radial-gradient(120% 90% at 82% 8%, #fff3d9 0%, transparent 55%),
-    linear-gradient(180deg, #dcebf5 0%, #f3e8d5 46%, #e9dcc6 100%);
+    linear-gradient(180deg, #c9d8e2 0%, #e6dbc4 46%, #cbb894 100%);
 }
 .bento-app-shell .gh-photo {
   position: absolute;
-  inset: -4%;
-  width: 108%;
-  height: 108%;
+  inset: -6%;
+  width: 112%;
+  height: 112%;
+  max-width: none;
+  max-height: none;
   object-fit: cover;
   object-position: 50% 38%;
   filter: saturate(0.96) brightness(0.92) contrast(1);
   animation: none;
-  transform: scale(1.02);
   will-change: transform;
 }
 .bento-app-shell .gh-sun {
@@ -4819,9 +4820,6 @@ main.wrap {
 @media (prefers-reduced-motion: reduce) {
   .bento-app-shell .gh-photo,
   .bento-app-shell .gh-sun { animation: none; }
-  .bento-app-shell .gh-photo {
-    transform: translate3d(0, calc(var(--gh-scroll, 0px) * -0.03), 0) scale(1.06);
-  }
 }
 
 /* ── Live telemetry ticker ────────────────────────────── */
