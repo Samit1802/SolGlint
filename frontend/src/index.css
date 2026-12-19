@@ -5083,51 +5083,50 @@ main.wrap {
   pointer-events: none;
   animation: sp-breathe 9s ease-in-out infinite reverse;
 }
+/* Header ink: warm slate-brown over the dawn photo — editorial, no scrim. */
 .bento-app-shell .da-head-title {
-  text-shadow: 0 2px 30px rgba(0, 0, 0, 0.45);
+  color: #241a10;
+  text-shadow: 0 1px 0 rgba(255, 250, 238, 0.55);
 }
 .bento-app-shell .da-head-sub {
-  color: #e5edf5;
-  text-shadow: 0 1px 14px rgba(20, 14, 6, 0.5);
+  color: #4c3a26;
+  text-shadow: 0 1px 0 rgba(255, 250, 238, 0.45);
 }
-.bento-app-shell .da-head-eyebrowtext { color: rgba(238, 222, 190, 0.85); }
+.bento-app-shell .da-head-eyebrowtext { color: #6d542f; }
 .bento-app-shell .da-chip {
-  background: rgba(255, 248, 230, 0.14);
-  border-color: rgba(255, 230, 180, 0.3);
-  color: #fdf3df;
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background: rgba(255, 250, 238, 0.55);
+  border-color: rgba(146, 96, 28, 0.34);
+  color: #3d2b16;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+.bento-app-shell .da-chip b { color: #9a5b12; }
+.bento-app-shell .ov2-live {
+  color: #8a5a12;
+  border-color: rgba(146, 96, 28, 0.45);
+  background: rgba(255, 244, 214, 0.55);
 }
 
-/* Header scrim: the bright dawn photo needs a warm local shade so the
-   white editorial headers stay readable (and premium, not washed out). */
-.bento-app-shell .da-head::before {
-  content: "";
-  position: absolute;
-  inset: -70px -14% -40px -8%;
-  z-index: -1;
-  background:
-    radial-gradient(58% 78% at 30% 46%, rgba(26, 18, 8, 0.46) 0%, rgba(26, 18, 8, 0.3) 46%, transparent 78%);
-  pointer-events: none;
-}
+/* Golden halo only (no tint): the sun-side glow behind the headers. */
 .bento-app-shell .da-head::after {
   content: "";
   position: absolute;
-  right: -4%;
-  top: -90px;
-  width: min(420px, 46vw);
-  height: 340px;
+  z-index: 0;
+  right: 3%;
+  top: -72px;
+  width: 230px;
+  height: 230px;
   border-radius: 50%;
-  border: 1px solid rgba(245, 185, 66, 0.16);
+  border: 1px solid rgba(146, 96, 28, 0.3);
   background:
-    repeating-radial-gradient(circle at 50% 50%, transparent 0 34px, rgba(245, 185, 66, 0.07) 35px 36px),
-    radial-gradient(circle at 50% 50%, rgba(245, 185, 66, 0.08), transparent 64%);
-  opacity: 0.7;
+    repeating-radial-gradient(circle at 50% 50%, transparent 0 34px, rgba(146, 96, 28, 0.12) 35px 36px),
+    radial-gradient(circle at 50% 50%, rgba(255, 196, 92, 0.14), transparent 64%);
+  opacity: 0.85;
   pointer-events: none;
   animation: sp-breathe 9s ease-in-out infinite reverse;
 }
 .bento-app-shell .da-grad {
-  background-image: linear-gradient(92deg, #fde68a 0%, #f5b942 30%, #fb923c 55%, #fde68a 80%, #f5b942 100%);
+  background-image: linear-gradient(92deg, #b45309 0%, #d97706 34%, #ea580c 62%, #b45309 100%);
   background-size: 220% auto;
   animation: sp-gradient-pan 7s linear infinite;
 }
