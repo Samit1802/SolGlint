@@ -687,7 +687,6 @@ export function OverviewBento({
           <form onSubmit={onSubmitKwh} className="ov2-quicklog">
             <div className="ov2-quicklog-head">
               <span>Quick log today&apos;s kWh</span>
-              <small>No CSV needed</small>
             </div>
             <div className="ov2-quicklog-row">
               <input
