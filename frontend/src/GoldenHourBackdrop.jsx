@@ -95,9 +95,6 @@ export function GoldenHourBackdrop() {
         decoding="async"
         fetchPriority="high"
       />
-      <div className="gh-sun" />
-      <div className="gh-haze" />
-      <div className="gh-grain" />
     </div>
   );
 }

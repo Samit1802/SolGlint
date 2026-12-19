@@ -386,10 +386,6 @@ export function OverviewBento({
       <section className="ov2-hero ov2-rise">
         <img className="ov2-hero-img" src={solarHeroImg} alt="" aria-hidden="true" />
         <div className="ov2-hero-shade" aria-hidden="true" />
-        <div className="ov2-hero-aura" aria-hidden="true" />
-        <div className="ov2-hero-rays" aria-hidden="true" />
-        <div className="ov2-hero-glint" aria-hidden="true" />
-        <div className="ov2-hero-scan" aria-hidden="true" />
         <div className="ov2-hero-inner">
           <div className="ov2-hero-copy">
             <div className="ov2-eyebrow">
