@@ -5912,3 +5912,184 @@ main.wrap {
   .bento-app-shell .kt-rows.is-in tbody tr,
   .bento-app-shell .ov2-readlist.is-in li { animation: none !important; }
 }
+
+/* =========================================================
+   DEEPER ANALYTICS — weather correlation, fleet ranking,
+   inverter drill-down. Scoped to the dashboard shell.
+   ========================================================= */
+.bento-app-shell .an-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.bento-app-shell .an-stat {
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
+  padding: 13px 15px;
+}
+.bento-app-shell .an-stat-label {
+  display: block;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #8b98a8;
+}
+.bento-app-shell .an-stat-val {
+  display: block;
+  margin-top: 5px;
+  font-family: "Space Grotesk", "Inter Variable", system-ui, sans-serif;
+  font-size: 1.45rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
+}
+.bento-app-shell .an-stat-note { display: block; margin-top: 3px; font-size: 11px; color: #7c8a9c; }
+.bento-app-shell .an-verdict {
+  margin: 16px 0 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: #aebacc;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 14px;
+}
+
+/* Inverter drill-down */
+.bento-app-shell .an-inv-switch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 20px;
+}
+.bento-app-shell .an-inv-chip {
+  font-family: "Space Grotesk", "Inter Variable", system-ui, sans-serif;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+}
+.bento-app-shell .an-inv-chip:hover { border-color: rgba(245, 185, 66, 0.45); color: #fde68a; }
+.bento-app-shell .an-inv-chip.is-active {
+  background: linear-gradient(135deg, #fbbf24, #f59e0b);
+  border-color: transparent;
+  color: #1a1205;
+  box-shadow: 0 8px 22px rgba(245, 158, 11, 0.35);
+}
+.bento-app-shell .an-inv-chip.is-hot:not(.is-active) { border-color: rgba(242, 116, 87, 0.5); color: #fda08c; }
+.bento-app-shell .an-inv-chip.is-offline:not(.is-active) { color: #7c8a9c; border-style: dashed; }
+
+.bento-app-shell .an-drill {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 150px;
+  gap: 26px;
+  align-items: center;
+}
+.bento-app-shell .an-drill-id {
+  font-family: "Space Grotesk", "Inter Variable", system-ui, sans-serif;
+  font-size: 1.6rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: #ffffff;
+}
+.bento-app-shell .an-drill-rated { margin-left: 10px; font-size: 12px; font-weight: 600; color: #7c8a9c; }
+.bento-app-shell .an-bars { margin-top: 16px; display: flex; flex-direction: column; gap: 12px; }
+.bento-app-shell .an-bar-row {
+  display: grid;
+  grid-template-columns: 118px minmax(0, 1fr) 96px;
+  align-items: center;
+  gap: 12px;
+}
+.bento-app-shell .an-bar-label { font-size: 12px; font-weight: 600; color: #9aa6b5; }
+.bento-app-shell .an-bar-track {
+  height: 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+.bento-app-shell .an-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.8s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.bento-app-shell .an-bar-val {
+  font-family: "Space Grotesk", "Inter Variable", system-ui, sans-serif;
+  font-size: 15px;
+  font-weight: 700;
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.bento-app-shell .an-bar-val small { font-size: 10.5px; font-weight: 600; color: #7c8a9c; margin-left: 3px; }
+.bento-app-shell .an-drill-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 22px;
+  margin-top: 16px;
+  font-size: 12.5px;
+  color: #8b98a8;
+}
+.bento-app-shell .an-drill-stats b { color: #e2e8f0; font-variant-numeric: tabular-nums; }
+
+.bento-app-shell .an-pr { position: relative; width: 150px; height: 150px; justify-self: center; }
+.bento-app-shell .an-pr-svg { width: 100%; height: 100%; transform: rotate(-90deg); }
+.bento-app-shell .an-pr-track { fill: none; stroke: rgba(255, 255, 255, 0.09); stroke-width: 9; }
+.bento-app-shell .an-pr-arc {
+  fill: none;
+  stroke: var(--an-pr-color, #f5b942);
+  stroke-width: 9;
+  stroke-linecap: round;
+  stroke-dashoffset: var(--an-off, 100);
+  transition: stroke-dashoffset 0.9s cubic-bezier(0.22, 1, 0.36, 1), stroke 0.3s ease;
+  filter: drop-shadow(0 0 8px var(--an-pr-color, transparent));
+}
+.bento-app-shell .an-pr-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.bento-app-shell .an-pr-val {
+  font-family: "Plus Jakarta Sans", "Inter Variable", system-ui, sans-serif;
+  font-size: 1.55rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
+}
+.bento-app-shell .an-pr-label { font-size: 10px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: #7c8a9c; }
+
+/* Tile selects + selected ring */
+.bento-app-shell button.da-inv {
+  text-align: left;
+  font: inherit;
+  display: block;
+  width: 100%;
+  cursor: pointer;
+}
+.bento-app-shell button.da-inv:hover { filter: none; }
+.bento-app-shell button.da-inv.is-selected {
+  border-color: rgba(245, 185, 66, 0.65);
+  box-shadow: 0 0 0 3px rgba(245, 185, 66, 0.18), 0 18px 42px rgba(0, 0, 0, 0.38);
+}
+
+@media (max-width: 760px) {
+  .bento-app-shell .an-stats { grid-template-columns: 1fr; }
+  .bento-app-shell .an-drill { grid-template-columns: 1fr; }
+  .bento-app-shell .an-pr { justify-self: start; }
+  .bento-app-shell .an-bar-row { grid-template-columns: 96px minmax(0, 1fr) 80px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bento-app-shell .an-bar-fill,
+  .bento-app-shell .an-pr-arc { transition: none; }
+}

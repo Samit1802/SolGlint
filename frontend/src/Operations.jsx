@@ -19,6 +19,7 @@ import {
 import { fmt, money, day, auditRows, exportAudit, profiles } from "./economics";
 import { ScrollRevealCard } from "./ScrollReveal";
 import { useInViewOnce } from "./useInViewOnce";
+import { InverterDrilldown } from "./Analytics";
 
 const INVERTER_OFFSETS = [
   { id: "INV-01", delta: -0.3 },
@@ -243,6 +244,7 @@ export function ForecastRoiCard({
 export function InvertersWashLogTab({ history, site, demo, status, manualLogs, onDeleteWash }) {
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [selectedInv, setSelectedInv] = useState(null);
   const [invGridRef, invGridInView] = useInViewOnce({ threshold: 0.18 });
   const [manualRef, manualInView] = useInViewOnce({ threshold: 0.2 });
   const [auditRef, auditInView] = useInViewOnce({ threshold: 0.15 });
@@ -259,16 +261,24 @@ export function InvertersWashLogTab({ history, site, demo, status, manualLogs, o
         status: inv.status || "NORMAL",
         excluded: Boolean(inv.excluded_from_soiling),
         measuredKw: Number(inv.measured_kw ?? 0),
+        expectedKw: Number(inv.expected_clean_kw ?? 0),
+        normalizedPr: inv.normalized_pr != null ? Number(inv.normalized_pr) : null,
+        ratedKw: Number(inv.rated_kw ?? 500),
       }))
     : INVERTER_OFFSETS.map((inv) => {
         const val = Math.max(0, Number((fleetAvg + inv.delta).toFixed(2)));
+        const pr = 1 - val / 100;
+        const expected = 500 * 0.68;
         return {
           id: inv.id,
           pct: val,
           devPct: Number((-inv.delta).toFixed(2)),
           status: "NORMAL",
           excluded: false,
-          measuredKw: 0,
+          measuredKw: Number((expected * pr).toFixed(2)),
+          expectedKw: expected,
+          normalizedPr: Number(pr.toFixed(4)),
+          ratedKw: 500,
         };
       });
   const outlierCount = Number(status?.outlier_count || inverters.filter((i) => i.excluded).length);
@@ -340,11 +350,16 @@ export function InvertersWashLogTab({ history, site, demo, status, manualLogs, o
                   ? "LIKELY FAULT / SHADING"
                   : "NORMAL";
               return (
-                <div
+                <button
                   key={inv.id}
+                  type="button"
+                  aria-label={`${inv.id}, ${pillLabel}, ${isOffline ? "0.0 kW" : `${fmt(inv.pct, 2)}% soiling`}. Show drill-down.`}
+                  aria-pressed={selectedInv === inv.id}
+                  onClick={() => setSelectedInv(inv.id)}
                   className={
                     "da-inv" +
-                    (isOffline ? " is-offline" : isFlagged ? " is-hot" : "")
+                    (isOffline ? " is-offline" : isFlagged ? " is-hot" : "") +
+                    (selectedInv === inv.id ? " is-selected" : "")
                   }
                   style={{ "--sp-i": idx, "--kt-i": idx }}
                 >
@@ -385,11 +400,28 @@ export function InvertersWashLogTab({ history, site, demo, status, manualLogs, o
                       {fmt(inv.devPct, 1)}% vs median
                     </b>
                   </div>
-                </div>
+                </button>
               );
             })}
           </div>
         </section>
+      </ScrollRevealCard>
+
+      <ScrollRevealCard delay={40}>
+        <InverterDrilldown
+          inverters={inverters.map((i) => ({
+            inverter_id: i.id,
+            measured_kw: i.measuredKw,
+            expected_clean_kw: i.expectedKw,
+            normalized_pr: i.normalizedPr,
+            deviation_from_median_pct: i.devPct,
+            rated_kw: i.ratedKw,
+            status: i.status,
+            excluded_from_soiling: i.excluded,
+          }))}
+          selectedId={selectedInv}
+          onSelect={setSelectedInv}
+        />
       </ScrollRevealCard>
 
       {manualLogs.length > 0 && (

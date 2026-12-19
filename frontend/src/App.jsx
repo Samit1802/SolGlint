@@ -17,6 +17,7 @@ import {
 import { utility, profiles, project, hourly, fmt } from "./economics";
 import { OverviewBento, ForecastChartCard, BreakevenCrossingCard } from "./Charts";
 import { ForecastRoiCard, InvertersWashLogTab, PlantSettingsTab } from "./Operations";
+import { FleetRankingCard, WeatherCorrelationCard } from "./Analytics";
 import { Login, SolarCleanLogo } from "./Login";
 import { SolarBootSequence } from "./SolarBootSequence";
 import { ScrollProgressBar } from "./ScrollReveal";
@@ -688,6 +689,8 @@ function Dashboard({
               rec,
             }}
           />
+          <WeatherCorrelationCard history={history} />
+          <FleetRankingCard fleet={fleet} site={site} onSelectSite={choose} />
         </div>
       );
     }

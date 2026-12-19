@@ -1,5 +1,14 @@
 import { utility, project, day } from "./economics";
 
+const INVERTER_DEMO = [
+  { id: "INV-01", delta: -0.3 },
+  { id: "INV-02", delta: 0.1 },
+  { id: "INV-03", delta: -0.1 },
+  { id: "INV-04", delta: 0.3 },
+  { id: "INV-05", delta: 0.0 },
+  { id: "INV-06", delta: 0.2 },
+];
+
 // Development only. No simulated record is ever submitted to FastAPI.
 export function preview(site, { cost, scale }) {
   const stamp = (i) =>
@@ -91,6 +100,27 @@ export function preview(site, { cost, scale }) {
       last_updated,
       last_24h_actual_kwh: intraday.reduce((a, b) => a + b.actual_kw, 0),
       last_24h_lost_kwh: active.daily_revenue_loss_inr / 6.5,
+      fleet_median_pr: 1 - active.current_soiling_pct / 100,
+      outlier_count: 0,
+      flagged_inverter_ids: [],
+      inverters: INVERTER_DEMO.map((inv, idx) => {
+        const soilingPct = Math.max(0, active.current_soiling_pct + inv.delta);
+        const pr = 1 - soilingPct / 100;
+        const expected = 500 * (0.72 - idx * 0.015);
+        return {
+          inverter_id: inv.id,
+          rated_kw: 500,
+          measured_kw: Number((expected * pr).toFixed(2)),
+          expected_clean_kw: Number(expected.toFixed(2)),
+          measured_ghi: 842,
+          normalized_pr: Number(pr.toFixed(4)),
+          soiling_pct: Number(soilingPct.toFixed(2)),
+          deviation_from_median_pct: Number((-inv.delta).toFixed(2)),
+          status: "NORMAL",
+          excluded_from_soiling: false,
+          timestamp: last_updated,
+        };
+      }),
     },
     forecast: { model_source: "physics_state_forecaster" },
     rec: active,
