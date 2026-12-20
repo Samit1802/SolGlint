@@ -691,9 +691,11 @@ export function OverviewBento({
             <div className="ov2-quicklog-row">
               <input
                 type="number"
+                inputMode="decimal"
                 min="0"
                 step="any"
-                placeholder="Enter kWh"
+                placeholder="e.g. 11500"
+                autoComplete="off"
                 aria-label="Quick log today's kWh"
                 className="ov2-kwh-input"
                 value={kwhInput}
