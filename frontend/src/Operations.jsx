@@ -15,7 +15,26 @@ import {
   Plus,
   SlidersHorizontal,
   Trash2,
+  Upload,
+  FileSpreadsheet,
+  FileText,
+  Database,
+  Activity,
+  Gauge,
+  ShieldAlert,
+  ChevronDown,
 } from "lucide-react";
+import {
+  ResponsiveContainer,
+  ComposedChart,
+  Bar,
+  Cell,
+  ReferenceLine,
+  XAxis,
+  YAxis,
+  Tooltip,
+  CartesianGrid,
+} from "recharts";
 import { fmt, money, day, auditRows, exportAudit, profiles } from "./economics";
 import { ScrollRevealCard } from "./ScrollReveal";
 import { useInViewOnce } from "./useInViewOnce";
@@ -241,13 +260,88 @@ export function ForecastRoiCard({
   );
 }
 
-export function InvertersWashLogTab({ history, site, demo, status, manualLogs, onDeleteWash }) {
+export function InvertersWashLogTab({
+  history,
+  site,
+  demo,
+  status,
+  manualLogs,
+  onDeleteWash,
+  request,
+  refresh,
+}) {
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [selectedInv, setSelectedInv] = useState(null);
+  const [showSimInverters, setShowSimInverters] = useState(false);
+  const [diag, setDiag] = useState(null);
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [pqTab, setPqTab] = useState("gaps");
+  const [candBusyDate, setCandBusyDate] = useState(null);
+  const [candNotice, setCandNotice] = useState("");
   const [invGridRef, invGridInView] = useInViewOnce({ threshold: 0.18 });
   const [manualRef, manualInView] = useInViewOnce({ threshold: 0.2 });
   const [auditRef, auditInView] = useInViewOnce({ threshold: 0.15 });
+
+  async function reloadDiagnostics() {
+    if (demo || !site || typeof request !== "function") return;
+    setDiagBusy(true);
+    try {
+      const res = await request(`/api/plants/${encodeURIComponent(site)}/diagnostics`);
+      setDiag(res);
+    } catch {
+      // Keep prior diagnostics if transient error
+    } finally {
+      setDiagBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    if (demo || !site || typeof request !== "function") return;
+    let cancelled = false;
+    request(`/api/plants/${encodeURIComponent(site)}/diagnostics`)
+      .then((res) => {
+        if (!cancelled) setDiag(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [demo, site, status?.timestamp]);
+
+  async function handleCandidateAction(candidateDate, action) {
+    if (demo || !request || candBusyDate) return;
+    setCandBusyDate(candidateDate);
+    setCandNotice("");
+    try {
+      const res = await request(
+        `/api/plants/${encodeURIComponent(site)}/wash-candidates/${encodeURIComponent(candidateDate)}/action`,
+        { action },
+        "POST",
+      );
+      setCandNotice(
+        res.status === "CONFIRMED"
+          ? `Confirmed ${candidateDate} wash event and updated cleaning log.`
+          : `Dismissed wash candidate for ${candidateDate}.`,
+      );
+      await reloadDiagnostics();
+      await refresh?.();
+    } catch (err) {
+      setCandNotice(err?.message || `Unable to ${action} wash candidate.`);
+    } finally {
+      setCandBusyDate(null);
+    }
+  }
+
+  const reconSummary = diag?.meter_reconciliation?.summary || {};
+  const reconRows = diag?.meter_reconciliation?.rows || [];
+  const pqSummary = diag?.grid_pq_summary || {};
+  const pqEvents = diag?.grid_pq_events || [];
+  const dataGaps = diag?.data_gaps || [];
+  const incompleteDays = diag?.incomplete_days || [];
+  const washCandidates = diag?.wash_candidates || [];
+  const pendingCandidates = washCandidates.filter((c) => c.status === "PENDING");
   const rows = history ? auditRows(history) : [];
   const fleetAvg = Number(status?.current_soiling_pct || 0);
   const apiInverters = Array.isArray(status?.inverters) && status.inverters.length > 0
@@ -289,29 +383,409 @@ export function InvertersWashLogTab({ history, site, demo, status, manualLogs, o
       <header className="da-head ov2-rise">
         <div className="da-head-eyebrow">
           <span className="ov2-live">
-            <i aria-hidden="true" /> Fleet health
+            <i aria-hidden="true" /> Meter &amp; grid telemetry
           </span>
-          <span className="da-head-eyebrowtext">6 string inverters · 500 kW each</span>
+          <span className="da-head-eyebrowtext">ABT Main &amp; Check · PQ · Wash audit</span>
         </div>
         <h1 className="da-head-title">
-          Inverter drift &amp; <span className="da-grad">wash audit trail</span>
+          Grid, meter &amp; <span className="da-grad">wash audit log</span>
         </h1>
         <p className="da-head-sub">
-          String-group soiling variance and recorded cleaning resets across the Jodhpur 3 MW array.
+          Main vs. Check meter reconciliation, 5-minute grid power quality &amp; gap log, auto wash-candidate detector, and confirmed cleaning resets.
         </p>
         <div className="da-head-chips">
           <span className="da-chip">
-            <Cpu className="w-3.5 h-3.5" />6 string inverters · 500 kW each
+            <Activity className="w-3.5 h-3.5" />
+            Main vs Check <b>{reconSummary.total_days ?? 0}d audited</b>
           </span>
           <span className="da-chip">
-            Fleet avg soiling <b>{fmt(fleetAvg, 2)}%</b>
+            Pending wash candidates <b>{pendingCandidates.length}</b>
+          </span>
+          <span className="da-chip">
+            Grid PQ &amp; gaps <b>{(pqSummary.total_events ?? 0) + (pqSummary.data_gaps ?? 0)}</b>
           </span>
         </div>
       </header>
 
-      <ScrollRevealCard delay={0}>
-        <section className="da-card da-panel">
-          <div className="da-card-head">
+      {!demo && (
+        <ScrollRevealCard delay={0}>
+          <section className="da-card da-panel">
+            <div className="da-card-head">
+              <div>
+                <h2 className="da-card-title">
+                  <span className="da-iconbox">
+                    <CheckCircle2 className="w-5 h-5" />
+                  </span>
+                  Auto wash-candidate detector
+                </h2>
+                <p className="da-card-sub">
+                  Dry day-over-day &gt;5% PR step jumps automatically surfaced for operator review
+                </p>
+              </div>
+              <span className={pendingCandidates.length > 0 ? "ov2-pill ov2-pill-amber" : "ov2-pill ov2-pill-calm"}>
+                <i aria-hidden="true" />
+                {pendingCandidates.length > 0
+                  ? `${pendingCandidates.length} pending review`
+                  : "All candidates reviewed"}
+              </span>
+            </div>
+
+            {candNotice && (
+              <p className="da-note is-ok mb-3" role="status">
+                {candNotice}
+              </p>
+            )}
+
+            {washCandidates.length === 0 ? (
+              <p className="da-empty">
+                {diagBusy ? "Scanning plant telemetry for dry PR step-ups…" : "No unreviewed >5% dry step jumps detected."}
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {washCandidates.map((c) => {
+                  const busyRow = candBusyDate === c.candidate_date;
+                  return (
+                    <div
+                      key={c.candidate_date}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-white/[0.03] border border-white/10 px-4 py-3 text-xs"
+                    >
+                      <div className="space-y-0.5">
+                        <div className="flex items-center gap-2">
+                          <strong className="text-sm text-white tabular-nums">{day(c.candidate_date, true)}</strong>
+                          <span className="rounded-full bg-[#4DB6AC]/15 border border-[#4DB6AC]/35 px-2 py-0.5 text-[11px] font-semibold text-[#80CBC4] tabular-nums">
+                            +{fmt(c.jump_pct, 1)}% PR jump
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
+                              c.status === "CONFIRMED"
+                                ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/35"
+                                : c.status === "DISMISSED"
+                                  ? "bg-slate-700/40 text-slate-400 border border-white/10"
+                                  : "bg-amber-500/15 text-amber-300 border border-amber-500/35"
+                            }`}
+                          >
+                            {c.status}
+                          </span>
+                        </div>
+                        <p className="text-slate-400 tabular-nums">
+                          Compared against {c.prev_date || "prior day"} · Rain {fmt(c.rain_mm, 1)} mm
+                        </p>
+                      </div>
+
+                      {c.status === "PENDING" && (
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            className="ov2-btn-primary da-btn-sm"
+                            disabled={Boolean(candBusyDate)}
+                            onClick={() => handleCandidateAction(c.candidate_date, "confirm")}
+                          >
+                            {busyRow ? "Saving…" : "Confirm as Wash"}
+                          </button>
+                          <button
+                            type="button"
+                            className="ov2-btn-ghost da-btn-sm"
+                            disabled={Boolean(candBusyDate)}
+                            onClick={() => handleCandidateAction(c.candidate_date, "dismiss")}
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </ScrollRevealCard>
+      )}
+
+      {!demo && (
+        <ScrollRevealCard delay={40}>
+          <section className="da-card da-panel">
+            <div className="da-card-head">
+              <div>
+                <h2 className="da-card-title">
+                  <span className="da-iconbox">
+                    <Gauge className="w-5 h-5" />
+                  </span>
+                  Main vs. Check meter reconciliation
+                </h2>
+                <p className="da-card-sub">
+                  Daily ABT_Main Meter vs ABT_Check Meter export agreement (flags drift &gt; 0.5%)
+                </p>
+              </div>
+              <span className={(reconSummary.flagged_days || 0) > 0 ? "ov2-pill ov2-pill-hot" : "ov2-pill ov2-pill-calm"}>
+                <i aria-hidden="true" />
+                {(reconSummary.flagged_days || 0) > 0
+                  ? `${reconSummary.flagged_days} days > 0.5% drift`
+                  : `Within 0.5% · max ${fmt(reconSummary.max_drift_pct || 0, 2)}%`}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4 text-xs">
+              <div className="rounded-xl bg-white/[0.03] border border-white/10 p-3">
+                <span className="text-slate-400">Main Meter Total</span>
+                <div className="text-base font-semibold text-white tabular-nums mt-0.5">
+                  {fmt((reconSummary.total_main_kwh || 0) / 1000, 2)} MWh
+                </div>
+              </div>
+              <div className="rounded-xl bg-white/[0.03] border border-white/10 p-3">
+                <span className="text-slate-400">Check Meter Total</span>
+                <div className="text-base font-semibold text-white tabular-nums mt-0.5">
+                  {fmt((reconSummary.total_check_kwh || 0) / 1000, 2)} MWh
+                </div>
+              </div>
+              <div className="rounded-xl bg-white/[0.03] border border-white/10 p-3">
+                <span className="text-slate-400">Cumulative Drift</span>
+                <div className="text-base font-semibold text-[#80CBC4] tabular-nums mt-0.5">
+                  {fmt(reconSummary.total_drift_kwh || 0, 1)} kWh
+                </div>
+              </div>
+              <div className="rounded-xl bg-white/[0.03] border border-white/10 p-3">
+                <span className="text-slate-400">Max Daily Drift</span>
+                <div className="text-base font-semibold text-[#F5B942] tabular-nums mt-0.5">
+                  {fmt(reconSummary.max_drift_pct || 0, 2)}%
+                </div>
+              </div>
+            </div>
+
+            {reconRows.length > 0 ? (
+              <div className="h-[220px] w-full">
+                <ResponsiveContainer>
+                  <ComposedChart data={reconRows} margin={{ top: 10, right: 16, left: 0, bottom: 0 }}>
+                    <CartesianGrid stroke="#1e293b" strokeDasharray="3 4" vertical={false} />
+                    <XAxis
+                      dataKey="date"
+                      tickFormatter={(d) => day(d)}
+                      stroke="#64748b"
+                      tick={{ fill: "#94a3b8", fontSize: 11 }}
+                      minTickGap={22}
+                    />
+                    <YAxis
+                      stroke="#64748b"
+                      tick={{ fill: "#94a3b8", fontSize: 11 }}
+                      tickFormatter={(v) => `${v}%`}
+                      domain={[-0.75, 0.75]}
+                      width={48}
+                    />
+                    <Tooltip
+                      isAnimationActive={false}
+                      content={({ active, payload }) => {
+                        if (!active || !payload?.length) return null;
+                        const r = payload[0].payload;
+                        return (
+                          <div className="tip da-tip">
+                            <b>{day(r.date, true)}</b>
+                            <div className="flex justify-between gap-4">
+                              <span>ABT Main</span>
+                              <strong>{fmt(r.main_export_kwh, 1)} kWh</strong>
+                            </div>
+                            <div className="flex justify-between gap-4">
+                              <span>ABT Check</span>
+                              <strong>{fmt(r.check_export_kwh, 1)} kWh</strong>
+                            </div>
+                            <div className="flex justify-between gap-4">
+                              <span>Drift</span>
+                              <strong className={r.flagged ? "text-rose-400" : "text-[#80CBC4]"}>
+                                {fmt(r.drift_kwh, 1)} kWh ({r.drift_pct >= 0 ? "+" : ""}
+                                {fmt(r.drift_pct, 2)}%)
+                              </strong>
+                            </div>
+                          </div>
+                        );
+                      }}
+                    />
+                    <ReferenceLine y={0.5} stroke="#F27457" strokeDasharray="4 4" strokeWidth={1.2} />
+                    <ReferenceLine y={-0.5} stroke="#F27457" strokeDasharray="4 4" strokeWidth={1.2} />
+                    <ReferenceLine y={0} stroke="#475569" strokeWidth={1} />
+                    <Bar dataKey="drift_pct" radius={[4, 4, 0, 0]} maxBarSize={14}>
+                      {reconRows.map((entry) => (
+                        <Cell
+                          key={entry.date}
+                          fill={entry.flagged ? "#F27457" : "#4DB6AC"}
+                          fillOpacity={0.85}
+                        />
+                      ))}
+                    </Bar>
+                  </ComposedChart>
+                </ResponsiveContainer>
+              </div>
+            ) : (
+              <p className="da-empty">Upload Solar LogIQ workbooks with an ABT_Check Meter sheet to compare meter drift.</p>
+            )}
+          </section>
+        </ScrollRevealCard>
+      )}
+
+      {!demo && (
+        <ScrollRevealCard delay={60}>
+          <section className="da-card da-panel">
+            <div className="da-card-head">
+              <div>
+                <h2 className="da-card-title">
+                  <span className="da-iconbox">
+                    <ShieldAlert className="w-5 h-5" />
+                  </span>
+                  Grid power quality &amp; downtime gaps
+                </h2>
+                <p className="da-card-sub">
+                  5-minute frequency excursions, voltage sags, daytime PF drops, and logger downtime intervals
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  className={pqTab === "gaps" ? "ov2-btn-primary da-btn-sm" : "ov2-btn-ghost da-btn-sm"}
+                  onClick={() => setPqTab("gaps")}
+                >
+                  Data Gaps ({dataGaps.length})
+                </button>
+                <button
+                  type="button"
+                  className={pqTab === "pq" ? "ov2-btn-primary da-btn-sm" : "ov2-btn-ghost da-btn-sm"}
+                  onClick={() => setPqTab("pq")}
+                >
+                  Grid PQ ({pqEvents.length})
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4 text-xs">
+              <div className="rounded-xl bg-white/[0.03] border border-white/10 p-3">
+                <span className="text-slate-400">Freq (&lt;49.5 / &gt;50.5 Hz)</span>
+                <div className="text-base font-semibold text-white tabular-nums mt-0.5">
+                  {pqSummary.frequency_excursions ?? 0} events
+                  {pqSummary.freq_min_hz != null && (
+                    <span className="text-[11px] font-normal text-slate-400 ml-1">
+                      ({pqSummary.freq_min_hz}–{pqSummary.freq_max_hz} Hz)
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="rounded-xl bg-white/[0.03] border border-white/10 p-3">
+                <span className="text-slate-400">Daytime PF &lt; 0.90</span>
+                <div className="text-base font-semibold text-white tabular-nums mt-0.5">
+                  {pqSummary.low_pf_events ?? 0} intervals
+                  {pqSummary.pf_min != null && (
+                    <span className="text-[11px] font-normal text-slate-400 ml-1">
+                      (min {pqSummary.pf_min})
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="rounded-xl bg-white/[0.03] border border-white/10 p-3">
+                <span className="text-slate-400">Voltage Sag / Imbalance</span>
+                <div className="text-base font-semibold text-white tabular-nums mt-0.5">
+                  {pqSummary.voltage_events ?? 0} events
+                  {pqSummary.v_min_v != null && (
+                    <span className="text-[11px] font-normal text-slate-400 ml-1">
+                      (min {fmt(pqSummary.v_min_v, 0)} V)
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="rounded-xl bg-white/[0.03] border border-white/10 p-3">
+                <span className="text-slate-400">Logger / Register Gaps</span>
+                <div className="text-base font-semibold text-[#F27457] tabular-nums mt-0.5">
+                  {pqSummary.data_gaps ?? 0} gaps ({incompleteDays.length}d flagged)
+                </div>
+              </div>
+            </div>
+
+            {pqTab === "gaps" && incompleteDays.length > 0 && (
+              <div className="mb-3 flex flex-wrap gap-2 text-[11px] text-slate-300">
+                <span className="text-slate-400 font-medium">Flagged partial / gap days:</span>
+                {incompleteDays.map((d) => (
+                  <span
+                    key={d.date}
+                    className="rounded-md bg-white/[0.05] border border-white/10 px-2 py-0.5 tabular-nums"
+                  >
+                    {d.date} · {d.day_samples}/{d.expected_samples} samples
+                    {d.reg_gap_kwh > 0 ? ` · +${fmt(d.reg_gap_kwh, 0)} kWh reg gap` : ""}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="da-tablewrap max-h-72 overflow-y-auto">
+              <table className="da-table">
+                <thead>
+                  <tr>
+                    <th>Timestamp</th>
+                    <th>Category</th>
+                    <th>Severity</th>
+                    <th>Detail</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(pqTab === "gaps" ? dataGaps : pqEvents).slice(0, 60).map((ev) => (
+                    <tr key={ev.id}>
+                      <td className="da-num whitespace-nowrap">{String(ev.timestamp).replace("T", " ")}</td>
+                      <td className="text-xs font-medium text-slate-200">{ev.category}</td>
+                      <td>
+                        <span
+                          className={
+                            ev.severity === "HIGH" ? "ov2-pill ov2-pill-hot" : "ov2-pill ov2-pill-amber"
+                          }
+                        >
+                          <i aria-hidden="true" />
+                          {ev.severity}
+                        </span>
+                      </td>
+                      <td className="text-xs text-slate-300">{ev.detail}</td>
+                    </tr>
+                  ))}
+                  {(pqTab === "gaps" ? dataGaps : pqEvents).length === 0 && (
+                    <tr>
+                      <td colSpan={4} className="text-center text-slate-400 py-4">
+                        No events recorded in this category.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </ScrollRevealCard>
+      )}
+
+      {!apiInverters ? (
+        <ScrollRevealCard delay={100}>
+          <section className="da-card da-panel">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="da-card-title">
+                  <span className="da-iconbox">
+                    <Cpu className="w-5 h-5" />
+                  </span>
+                  String &amp; inverter-level drift
+                </h2>
+                <p className="da-card-sub">
+                  No inverter telemetry feed connected — ready for future feed (using plant ABT meter exports today)
+                </p>
+              </div>
+              <button
+                type="button"
+                className="ov2-btn-ghost da-btn-sm inline-flex items-center gap-1.5"
+                onClick={() => setShowSimInverters((v) => !v)}
+              >
+                <ChevronDown
+                  className={`w-4 h-4 transition-transform ${showSimInverters ? "rotate-180" : ""}`}
+                />
+                {showSimInverters ? "Hide placeholder layout" : "Preview reference layout"}
+              </button>
+            </div>
+          </section>
+        </ScrollRevealCard>
+      ) : null}
+
+      {(apiInverters || showSimInverters) && (
+        <>
+          <ScrollRevealCard delay={0}>
+            <section className="da-card da-panel">
+              <div className="da-card-head">
             <div>
               <h2 className="da-card-title">
                 <span className="da-iconbox">
@@ -423,6 +897,8 @@ export function InvertersWashLogTab({ history, site, demo, status, manualLogs, o
           onSelect={setSelectedInv}
         />
       </ScrollRevealCard>
+        </>
+      )}
 
       {manualLogs.length > 0 && (
         <ScrollRevealCard delay={80}>
@@ -580,6 +1056,7 @@ export function PlantSettingsTab({
   refresh,
   demo,
   onOpenConnect,
+  onOpenReport,
 }) {
   const [washDate, setWashDate] = useState(status?.last_wash_date || "2026-10-25");
   const [fleetRef, fleetInView] = useInViewOnce({ threshold: 0.15 });
@@ -672,10 +1149,18 @@ export function PlantSettingsTab({
               Capacity profile, tariff, wash cost, baseline PR — or connect a new inverter site
             </p>
           </div>
-          <button type="button" className="ov2-btn-primary da-btn-sm" onClick={onOpenConnect}>
-            <Plus className="w-4 h-4" />
-            Connect plant
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {onOpenReport && (
+              <button type="button" className="ov2-btn-ghost da-btn-sm" onClick={onOpenReport}>
+                <FileText className="w-4 h-4" />
+                Export Report
+              </button>
+            )}
+            <button type="button" className="ov2-btn-primary da-btn-sm" onClick={onOpenConnect}>
+              <Plus className="w-4 h-4" />
+              Connect plant
+            </button>
+          </div>
         </div>
 
         <div className="da-formgrid">
@@ -835,6 +1320,15 @@ export function PlantSettingsTab({
             )}
           </form>
         )}
+        {!demo && (
+          <ExcelUploadDropzone
+            site={site}
+            demo={demo}
+            request={request}
+            refresh={refresh}
+            inline
+          />
+        )}
       </section>
 
       {fleet?.sites?.length > 0 && (
@@ -941,6 +1435,223 @@ export function PlantSettingsTab({
           </p>
         )}
       </section>
+    </div>
+  );
+}
+
+export function ExcelUploadDropzone({ site, demo, request, refresh, inline = false, onUploaded }) {
+  const inputRef = useRef(null);
+  const [files, setFiles] = useState([]);
+  const [dragging, setDragging] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState(null);
+  const [ingestStatus, setIngestStatus] = useState(null);
+  const [errorMsg, setErrorMsg] = useState("");
+
+  useEffect(() => {
+    if (demo || !site || typeof request !== "function") return;
+    let cancelled = false;
+    request(`/api/ingest/status?site_id=${encodeURIComponent(site)}`)
+      .then((res) => {
+        if (!cancelled) setIngestStatus(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [demo, site, request]);
+
+  function addPickedFiles(fileList) {
+    const picked = Array.from(fileList || []).filter((f) => /\.(xlsx|xlsm)$/i.test(f.name));
+    if (!picked.length) {
+      setErrorMsg("Please drop raw Solar LogIQ .xlsx workbooks (site or meter exports).");
+      return;
+    }
+    setErrorMsg("");
+    setFiles((prev) => {
+      const seen = new Set(prev.map((x) => `${x.name}:${x.size}`));
+      const next = [...prev];
+      for (const f of picked) {
+        if (!seen.has(`${f.name}:${f.size}`)) next.push(f);
+      }
+      return next;
+    });
+  }
+
+  async function handleUpload(e) {
+    e?.preventDefault();
+    if (demo || busy || !files.length) return;
+    setBusy(true);
+    setErrorMsg("");
+    try {
+      const formData = new FormData();
+      formData.append("site_id", site);
+      for (const f of files) formData.append("files", f);
+      const summary = await request("/api/ingest/upload", formData, "POST");
+      setResult(summary);
+      setFiles([]);
+      const latestStatus = await request(`/api/ingest/status?site_id=${encodeURIComponent(site)}`).catch(() => null);
+      if (latestStatus) setIngestStatus(latestStatus);
+      await refresh?.();
+      onUploaded?.(summary);
+    } catch (err) {
+      setErrorMsg(err?.message || "Failed to ingest Solar LogIQ .xlsx export.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const tagCounts = result?.weather_tags || ingestStatus?.weather_tag_counts || {};
+  const flaggedDays = result?.flagged_days || ingestStatus?.flagged_days || [];
+
+  return (
+    <div className={inline ? "da-subpanel" : "space-y-4"}>
+      <div className="da-subpanel-title">
+        <FileSpreadsheet className="w-4 h-4" />
+        Solar LogIQ .xlsx telemetry ingestion
+        <small>Auto Main/Check Meter · Data Hygiene · 5-min Classifier</small>
+      </div>
+
+      {ingestStatus && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.06] border border-white/10 px-2.5 py-1 tabular-nums">
+            <Database className="w-3.5 h-3.5 text-[#F5B942]" />
+            {fmt(ingestStatus.telemetry_rows, 0)} hourly rows stored
+          </span>
+          {ingestStatus.date_range?.start && (
+            <span className="rounded-full bg-white/[0.06] border border-white/10 px-2.5 py-1 tabular-nums">
+              {String(ingestStatus.date_range.start).slice(0, 10)} → {String(ingestStatus.date_range.end).slice(0, 10)}
+            </span>
+          )}
+          {Object.entries(tagCounts).map(([tag, cnt]) => (
+            <span
+              key={tag}
+              className="rounded-full bg-white/[0.05] border border-white/10 px-2.5 py-0.5 text-[11px] text-slate-300 tabular-nums"
+            >
+              {tag}: {cnt}d
+            </span>
+          ))}
+        </div>
+      )}
+
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => inputRef.current?.click()}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            inputRef.current?.click();
+          }
+        }}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragging(false);
+          addPickedFiles(e.dataTransfer.files);
+        }}
+        className={`rounded-xl border border-dashed p-5 text-center cursor-pointer transition-colors ${
+          dragging
+            ? "border-[#F5B942] bg-[#F5B942]/10"
+            : "border-white/20 bg-white/[0.03] hover:border-white/35 hover:bg-white/[0.05]"
+        }`}
+      >
+        <input
+          ref={inputRef}
+          type="file"
+          multiple
+          accept=".xlsx,.xlsm"
+          className="hidden"
+          onChange={(e) => {
+            addPickedFiles(e.target.files);
+            e.target.value = "";
+          }}
+        />
+        <Upload className="w-5 h-5 mx-auto mb-2 text-[#F5B942]" />
+        <p className="text-sm font-medium text-white">
+          Drop raw Solar LogIQ <code>.xlsx</code> workbooks here, or click to browse
+        </p>
+        <p className="text-xs text-slate-400 mt-1">
+          Supports <code>site-*.xlsx</code> &amp; <code>meter-*.xlsx</code> · preserves wash logs &amp; settings
+        </p>
+      </div>
+
+      {files.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-white/[0.04] border border-white/10 p-3">
+          <div className="flex flex-wrap gap-2">
+            {files.map((f, idx) => (
+              <span
+                key={`${f.name}-${idx}`}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#141619] border border-white/15 px-2.5 py-1 text-xs text-slate-200"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-[#4DB6AC]" />
+                {f.name}
+                <button
+                  type="button"
+                  aria-label={`Remove ${f.name}`}
+                  className="text-slate-400 hover:text-white ml-1"
+                  onClick={() => setFiles((prev) => prev.filter((_, i) => i !== idx))}
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="ov2-btn-primary da-btn-sm"
+            disabled={busy || demo}
+            onClick={handleUpload}
+          >
+            {busy ? "Ingesting workbooks…" : `Ingest ${files.length} file${files.length > 1 ? "s" : ""}`}
+          </button>
+        </div>
+      )}
+
+      {errorMsg && (
+        <p className="da-note is-err" role="alert">
+          {errorMsg}
+        </p>
+      )}
+
+      {result && (
+        <div className="rounded-xl bg-[#4DB6AC]/10 border border-[#4DB6AC]/30 p-3.5 text-xs text-slate-200 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-[#80CBC4]">
+            <span className="inline-flex items-center gap-1.5">
+              <CheckCircle2 className="w-4 h-4" />
+              Ingested {result.files_parsed?.join(", ")}
+            </span>
+            <span className="tabular-nums">
+              +{fmt(result.new_rows_added, 0)} new · {fmt(result.duplicates_skipped, 0)} duplicates skipped
+            </span>
+          </div>
+          <p className="text-slate-300 tabular-nums">
+            Range {result.date_range?.start} → {result.date_range?.end} · Latest soiling {fmt(result.latest_soiling_pct, 2)}% ·{" "}
+            {result.days_since_wash}d since wash · {result.grid_pq_events_count} PQ/gap events ·{" "}
+            {result.wash_candidates?.length || 0} wash candidates detected
+          </p>
+        </div>
+      )}
+
+      {flaggedDays.length > 0 && (
+        <div className="text-[11px] text-slate-400 flex flex-wrap gap-1.5 items-center">
+          <span className="text-slate-300 font-medium">Auto-flagged days:</span>
+          {flaggedDays.slice(0, 8).map((d) => (
+            <span
+              key={d.date}
+              className="rounded-md bg-white/[0.05] border border-white/10 px-2 py-0.5 tabular-nums"
+              title={`Samples: ${d.day_samples || 0} | Gap: ${d.register_gap_kwh || 0} kWh`}
+            >
+              {d.date} · {d.weather_tag}
+              {d.register_gap_kwh > 0 ? ` (+${fmt(d.register_gap_kwh, 0)} kWh gap)` : ""}
+            </span>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

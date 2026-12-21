@@ -8,7 +8,7 @@ import pandas as pd
 from datetime import datetime, timedelta
 from contextlib import asynccontextmanager
 from typing import Any, Optional
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -206,6 +206,71 @@ def init_db():
         """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_inv_site ON inverter_telemetry(site_id, inverter_id)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS daily_weather_tags (
+            site_id TEXT NOT NULL,
+            date TEXT NOT NULL,
+            weather_tag TEXT NOT NULL,
+            clear_ok INTEGER NOT NULL DEFAULT 0,
+            incomplete INTEGER NOT NULL DEFAULT 0,
+            day_samples INTEGER NOT NULL DEFAULT 0,
+            total_samples INTEGER NOT NULL DEFAULT 0,
+            expected_samples INTEGER NOT NULL DEFAULT 288,
+            export_kwh REAL NOT NULL DEFAULT 0.0,
+            register_kwh REAL,
+            reg_gap_kwh REAL NOT NULL DEFAULT 0.0,
+            morn_ratio REAL,
+            mid_ratio REAL,
+            mean_delta_p_kw REAL,
+            aft_drops INTEGER NOT NULL DEFAULT 0,
+            peak_kw REAL NOT NULL DEFAULT 0.0,
+            PRIMARY KEY (site_id, date)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS meter_reconciliation (
+            site_id TEXT NOT NULL,
+            date TEXT NOT NULL,
+            main_export_kwh REAL NOT NULL,
+            check_export_kwh REAL NOT NULL,
+            drift_kwh REAL NOT NULL,
+            drift_pct REAL NOT NULL,
+            flagged INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (site_id, date)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS grid_pq_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            site_id TEXT NOT NULL,
+            timestamp TEXT NOT NULL,
+            category TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            metric_value REAL,
+            unit TEXT,
+            detail TEXT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_gpq_site ON grid_pq_events(site_id, category, timestamp)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS wash_candidates (
+            site_id TEXT NOT NULL,
+            candidate_date TEXT NOT NULL,
+            prev_date TEXT,
+            jump_pct REAL NOT NULL,
+            rain_mm REAL NOT NULL DEFAULT 0.0,
+            status TEXT NOT NULL DEFAULT 'PENDING',
+            PRIMARY KEY (site_id, candidate_date)
+        )
+        """
+    )
 
     for sid, cfg in SITE_CALIBRATIONS.items():
         if cfg.get("wash_cost_inr") is not None:
@@ -1166,6 +1231,150 @@ def _days_since_last_wash(conn, site_id: str, latest_ts_str: str) -> int:
     return max(0, (current_date - last_wash_date).days)
 
 
+def _compute_soiling_backtest(site_id: str, xgb_model, tilt_factor: float = 1.0) -> dict:
+    """Evaluate 1-day walk-forward residuals on real Clear non-wash days for P10-P90 uncertainty."""
+    conn = get_db_conn()
+    tag_rows = conn.execute(
+        "SELECT date, weather_tag FROM daily_weather_tags WHERE site_id = ?",
+        (site_id,),
+    ).fetchall()
+    tel_rows = conn.execute(
+        """
+        SELECT timestamp, estimated_soiling_loss, pm10_ugm3, precipitation_mm,
+               relative_humidity_pct, wind_speed_kmh, quality_flag
+        FROM telemetry
+        WHERE site_id = ?
+        ORDER BY timestamp ASC
+        """,
+        (site_id,),
+    ).fetchall()
+    wash_rows = conn.execute(
+        "SELECT cleaned_at FROM cleaning_events WHERE site_id = ?",
+        (site_id,),
+    ).fetchall()
+    conn.close()
+
+    tag_map = {str(r["date"])[:10]: str(r["weather_tag"]) for r in tag_rows}
+    wash_dates = {str(r["cleaned_at"])[:10] for r in wash_rows if r["cleaned_at"]}
+
+    daily: dict[str, dict] = {}
+    for r in tel_rows:
+        ts = str(r["timestamp"])
+        d_str = ts[:10]
+        b = daily.setdefault(
+            d_str,
+            {
+                "valid_loss": None,
+                "last_loss": float(r["estimated_soiling_loss"] or 0.0),
+                "pm10_vals": [],
+                "precip_sum": 0.0,
+                "rh_morning": [],
+                "rh_all": [],
+                "wind_max": 0.0,
+            },
+        )
+        b["last_loss"] = float(r["estimated_soiling_loss"] or 0.0)
+        qflag = str(r["quality_flag"] or "VALID")
+        if qflag == "VALID":
+            b["valid_loss"] = float(r["estimated_soiling_loss"] or 0.0)
+        b["pm10_vals"].append(float(r["pm10_ugm3"] or 0.0))
+        b["precip_sum"] += float(r["precipitation_mm"] or 0.0)
+        rh = float(r["relative_humidity_pct"] or 45.0)
+        b["rh_all"].append(rh)
+        if "06:00" <= ts[11:16] <= "09:59":
+            b["rh_morning"].append(rh)
+        b["wind_max"] = max(b["wind_max"], float(r["wind_speed_kmh"] or 0.0))
+
+    dates = sorted(daily.keys())
+    features_step = getattr(xgb_model, "named_steps", {}).get("features") if xgb_model is not None else None
+    model_step = getattr(xgb_model, "named_steps", {}).get("model") if xgb_model is not None else None
+    inner_reg = getattr(model_step, "model_", None) if model_step is not None else None
+
+    abs_errors: list[float] = []
+    residuals: list[float] = []
+    since_wash = 0
+    for idx in range(1, len(dates)):
+        d_prev, d_curr = dates[idx - 1], dates[idx]
+        if d_curr in wash_dates:
+            since_wash = 0
+            continue
+        since_wash += 1
+        if d_prev in wash_dates:
+            continue
+        if (datetime.fromisoformat(d_curr).date() - datetime.fromisoformat(d_prev).date()).days != 1:
+            continue
+        if tag_map:
+            if tag_map.get(d_curr) != "Clear" or tag_map.get(d_prev) == "Incomplete":
+                continue
+
+        prev = daily[d_prev]
+        curr = daily[d_curr]
+        if curr["precip_sum"] >= 2.0:
+            since_wash = 0
+            continue
+
+        prev_loss_pct = (prev["valid_loss"] if prev["valid_loss"] is not None else prev["last_loss"]) * 100.0
+        curr_loss_pct = (curr["valid_loss"] if curr["valid_loss"] is not None else curr["last_loss"]) * 100.0
+        actual_delta = curr_loss_pct - prev_loss_pct
+        if abs(actual_delta) > 4.0:
+            continue
+
+        pm10_val = float(np.mean(curr["pm10_vals"])) if curr["pm10_vals"] else 80.0
+        pm25_val = pm10_val * 0.42
+        rh_val = float(np.mean(curr["rh_morning"] or curr["rh_all"] or [45.0]))
+        wind_val = max(2.0, float(curr["wind_max"]))
+
+        if xgb_model is not None and tsm is not None:
+            try:
+                step_df = pd.DataFrame(
+                    [
+                        {
+                            "current_soiling_loss_pct": 0.0,
+                            "days_since_last_wash": max(1, since_wash),
+                            "pm10_ugm3": pm10_val,
+                            "pm2_5_ugm3": pm25_val,
+                            "rain_mm": curr["precip_sum"],
+                            "wind_speed_kmh": wind_val,
+                            "humidity_pct": rh_val,
+                            "horizon_day": 1,
+                        }
+                    ]
+                )[tsm.CONTRACT_COLUMNS]
+                if features_step is not None and inner_reg is not None:
+                    xgb_delta = float(inner_reg.predict(features_step.transform(step_df))[0])
+                else:
+                    xgb_delta = float(xgb_model.predict(step_df)[0])
+                dew_mult = 1.25 if rh_val >= 75.0 else 1.0
+                hsu_base = (0.0008 * pm10_val + 0.0011 * pm25_val) * dew_mult
+                pred_delta = max(xgb_delta, hsu_base, 0.06)
+            except Exception:
+                dew_mult = 1.35 if rh_val >= 80.0 else 1.0
+                pred_delta = 2.6e-6 * 24.0 * pm10_val * tilt_factor * dew_mult * 100.0
+        else:
+            dew_mult = 1.35 if rh_val >= 80.0 else 1.0
+            pred_delta = 2.6e-6 * 24.0 * pm10_val * tilt_factor * dew_mult * 100.0
+
+        err = actual_delta - pred_delta
+        abs_errors.append(abs(err))
+        residuals.append(err)
+
+    if len(residuals) >= 3:
+        mae_pct = round(float(np.mean(abs_errors)), 3)
+        step_sigma = float(np.clip(np.sqrt(np.mean(np.square(residuals))), 0.22, 1.5))
+    elif len(residuals) > 0:
+        mae_pct = round(float(np.mean(abs_errors)), 3)
+        step_sigma = 0.42
+    else:
+        mae_pct = 0.35
+        step_sigma = 0.42
+
+    return {
+        "mae_pct": mae_pct,
+        "days_evaluated": len(residuals),
+        "step_sigma": step_sigma,
+    }
+
+
 def _generate_14d_projection(site_id: str, horizon_days: int = 14, system_scale: float = 1.0):
     conn = get_db_conn()
     latest = conn.execute(
@@ -1304,17 +1513,30 @@ def _generate_14d_projection(site_id: str, horizon_days: int = 14, system_scale:
             xgb_curve = None
             model_source = "Physics State Forecaster"
 
+    backtest = _compute_soiling_backtest(site_id, xgb_model, tilt_factor=tilt_factor)
+    step_sigma = float(backtest["step_sigma"])
+    steps_since_rain = 0
+
     forecast_days = []
     if xgb_curve is not None:
         for idx, (dt, row) in enumerate(daily_future.iloc[:horizon_days].iterrows()):
             loss = float(xgb_curve[idx]) / 100.0
             prev_loss = current_loss if idx == 0 else float(xgb_curve[idx - 1]) / 100.0
             rain_wash = bool(row["precip_mm"] >= 2.0)
+            if rain_wash:
+                steps_since_rain = 0
+                half_band = 0.25
+            else:
+                steps_since_rain += 1
+                half_band = max(0.30, 1.2816 * step_sigma * float(np.sqrt(steps_since_rain)))
+            center_pct = loss * 100.0
             lost_kwh = row["clean_kwh"] * max(0.0, loss - 0.002)
             forecast_days.append(
                 {
                     "date": dt.strftime("%Y-%m-%d"),
-                    "predicted_soiling_pct": round(loss * 100, 2),
+                    "predicted_soiling_pct": round(center_pct, 2),
+                    "p10_soiling_pct": round(max(0.0, center_pct - half_band), 2),
+                    "p90_soiling_pct": round(min(60.0, center_pct + half_band), 2),
                     "predicted_daily_delta_pct": round((loss - prev_loss) * 100, 3),
                     "expected_clean_kwh": round(float(row["clean_kwh"]), 2),
                     "predicted_lost_kwh": round(float(max(0.0, lost_kwh)), 2),
@@ -1326,21 +1548,30 @@ def _generate_14d_projection(site_id: str, horizon_days: int = 14, system_scale:
     else:
         loss = current_loss
         for dt, row in daily_future.iloc[:horizon_days].iterrows():
+            prev_loss = loss
             if row["precip_mm"] >= 5.0:
                 loss = 0.002
                 rain_wash = True
+                steps_since_rain = 0
+                half_band = 0.25
             else:
                 eff_part = 0.7 * row["dust"] + 0.3 * row["pm10"]
                 dew_mult = 1.35 if row["rh"] >= 80.0 else 1.0
                 daily_dep = 2.6e-6 * 24.0 * eff_part * tilt_factor * dew_mult
                 loss = min(0.35, loss + daily_dep)
                 rain_wash = False
+                steps_since_rain += 1
+                half_band = max(0.30, 1.2816 * step_sigma * float(np.sqrt(steps_since_rain)))
 
+            center_pct = loss * 100.0
             lost_kwh = row["clean_kwh"] * (loss - 0.002)
             forecast_days.append(
                 {
                     "date": dt.strftime("%Y-%m-%d"),
-                    "predicted_soiling_pct": round(loss * 100, 2),
+                    "predicted_soiling_pct": round(center_pct, 2),
+                    "p10_soiling_pct": round(max(0.0, center_pct - half_band), 2),
+                    "p90_soiling_pct": round(min(60.0, center_pct + half_band), 2),
+                    "predicted_daily_delta_pct": round((loss - prev_loss) * 100, 3),
                     "expected_clean_kwh": round(float(row["clean_kwh"]), 2),
                     "predicted_lost_kwh": round(float(max(0.0, lost_kwh)), 2),
                     "forecast_rain_mm": round(float(row["precip_mm"]), 1),
@@ -1356,6 +1587,10 @@ def _generate_14d_projection(site_id: str, horizon_days: int = 14, system_scale:
         "wash_cost_inr": scale_to_wash_cost_inr(system_scale, site_id=site_id),
         "forecast_start": current_ts.isoformat(),
         "model_source": model_source,
+        "backtest": {
+            "mae_pct": backtest["mae_pct"],
+            "days_evaluated": backtest["days_evaluated"],
+        },
         "days": forecast_days,
     }
 
@@ -1429,6 +1664,7 @@ def _compute_recommendation(
         "cumulative_loss_inr": round(total_14d_uncleaned_loss_inr, 2),
         "projected_14d_uncleaned_loss_inr": round(total_14d_uncleaned_loss_inr, 2),
         "reason": reason,
+        "backtest": forecast.get("backtest"),
         "daily_economics": days,
     }
 
@@ -1874,8 +2110,13 @@ def get_site_history(
 
     conn_p = get_db_conn()
     plant = _get_or_create_plant(conn_p, site_id)
+    tag_rows = conn_p.execute(
+        "SELECT date, weather_tag FROM daily_weather_tags WHERE site_id = ?",
+        (site_id,),
+    ).fetchall()
     conn_p.close()
     clean_baseline_pr = _plant_effective_pr(plant)
+    tag_map = {str(r["date"])[:10]: str(r["weather_tag"]) for r in tag_rows}
 
     daily = []
     for day_date, agg in daily_buckets.items():
@@ -1889,6 +2130,7 @@ def get_site_history(
                 "avg_pm10": round(agg["pm10_sum"] / agg["count"], 1),
                 "rain_mm": round(agg["rain_sum"], 1),
                 "was_washed": date_str in wash_dates,
+                "weather_tag": tag_map.get(date_str, "Clear"),
             }
         )
 
@@ -3138,3 +3380,641 @@ def log_array_cleaned(req: CleanEventRequest, current_user: dict = Depends(get_c
     """Legacy wash endpoint delegating to _record_plant_wash."""
     _require_plant_access(req.site_id, current_user["id"])
     return _record_plant_wash(plant_id=req.site_id, cleaned_at=req.cleaned_at, notes=req.notes)
+
+
+def _get_ingest_workbooks():
+    import sys
+    from pathlib import Path
+
+    src_dir = str(Path(__file__).resolve().parent.parent / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    from ingest_real_data import ingest_workbooks
+
+    return ingest_workbooks
+
+
+@app.post("/api/ingest/upload")
+async def upload_solar_logiq_exports(
+    site_id: str = Form("utility_3mw_plant_01"),
+    files: list[UploadFile] = File(...),
+    current_user: dict = Depends(get_current_user),
+):
+    """Ingest raw Solar LogIQ .xlsx exports (site & meter workbooks) without resetting user settings or washes."""
+    _require_plant_access(site_id, current_user["id"])
+    sources: list[tuple[str, bytes]] = []
+    for upload in files:
+        fname = upload.filename or "export.xlsx"
+        if not fname.lower().endswith((".xlsx", ".xlsm")):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file '{fname}'. Upload raw Solar LogIQ .xlsx workbooks.",
+            )
+        raw_bytes = await upload.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail=f"Uploaded file '{fname}' is empty.")
+        sources.append((fname, raw_bytes))
+    if not sources:
+        raise HTTPException(status_code=400, detail="Attach at least one Solar LogIQ .xlsx workbook.")
+
+    ingest_workbooks = _get_ingest_workbooks()
+    try:
+        raw_res = ingest_workbooks(site_id=site_id, sources=sources, user_id=current_user["id"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    tag_counts: dict[str, int] = {}
+    for row in raw_res.get("weather_tags", []):
+        wtag = str(row.get("weather_tag") or "Clear")
+        tag_counts[wtag] = tag_counts.get(wtag, 0) + 1
+
+    flagged_clean = [
+        {
+            "date": str(d.get("date")),
+            "weather_tag": str(d.get("weather_tag")),
+            "day_samples": int(d.get("day_samples") or 0),
+            "register_gap_kwh": float(d.get("reg_gap_kwh") or d.get("register_gap_kwh") or 0.0),
+            "export_kwh": float(d.get("export_kwh") or 0.0),
+        }
+        for d in raw_res.get("flagged_days", [])
+    ]
+    cands_clean = [
+        {
+            "candidate_date": str(c.get("candidate_date")),
+            "prev_date": str(c.get("prev_date")) if c.get("prev_date") else None,
+            "jump_pct": float(c.get("jump_pct") or 0.0),
+            "rain_mm": float(c.get("rain_mm") or 0.0),
+            "status": str(c.get("status") or "PENDING"),
+        }
+        for c in raw_res.get("wash_candidates", [])
+    ]
+    return {
+        "status": str(raw_res.get("status", "ingested")),
+        "site_id": str(raw_res.get("site_id", site_id)),
+        "files_parsed": [str(f) for f in raw_res.get("files_parsed", [])],
+        "weather_source": str(raw_res.get("weather_source", "open_meteo_hsu")),
+        "date_range": {
+            "start": str(raw_res.get("date_range", {}).get("start", "")),
+            "end": str(raw_res.get("date_range", {}).get("end", "")),
+        },
+        "total_5m_rows": int(raw_res.get("total_5m_rows") or 0),
+        "hourly_rows_stored": int(raw_res.get("hourly_rows_stored") or 0),
+        "new_rows_added": int(raw_res.get("new_rows_added") or 0),
+        "duplicates_skipped": int(raw_res.get("duplicates_skipped") or 0),
+        "latest_soiling_pct": float(raw_res.get("latest_soiling_pct") or 0.0),
+        "days_since_wash": int(raw_res.get("days_since_wash") or 0),
+        "weather_tags": tag_counts,
+        "flagged_days": flagged_clean,
+        "meter_reconciliation_flagged_days": int(raw_res.get("meter_reconciliation_flagged_days") or 0),
+        "grid_pq_events_count": int(raw_res.get("grid_pq_events_count") or 0),
+        "wash_candidates": cands_clean,
+    }
+
+
+@app.get("/api/ingest/status")
+def get_ingest_status(
+    site_id: str = "utility_3mw_plant_01",
+    current_user: dict = Depends(get_current_user),
+):
+    """Return ingested telemetry coverage, weather classification breakdown, and anomaly counts."""
+    plant = _require_plant_access(site_id, current_user["id"])
+    conn = get_db_conn()
+    tel_agg = conn.execute(
+        """
+        SELECT COUNT(*) AS row_count, MIN(timestamp) AS start_ts, MAX(timestamp) AS end_ts
+        FROM telemetry
+        WHERE site_id = ?
+        """,
+        (site_id,),
+    ).fetchone()
+    latest_tel = conn.execute(
+        "SELECT estimated_soiling_loss, timestamp FROM telemetry WHERE site_id = ? ORDER BY timestamp DESC LIMIT 1",
+        (site_id,),
+    ).fetchone()
+    tag_rows = conn.execute(
+        "SELECT weather_tag, COUNT(*) AS cnt FROM daily_weather_tags WHERE site_id = ? GROUP BY weather_tag",
+        (site_id,),
+    ).fetchall()
+    flagged_rows = conn.execute(
+        """
+        SELECT date, weather_tag, day_samples, reg_gap_kwh, export_kwh, morn_ratio, mid_ratio
+        FROM daily_weather_tags
+        WHERE site_id = ? AND (weather_tag IN ('Incomplete', 'Overcast', 'Morning Haze') OR reg_gap_kwh > 0)
+        ORDER BY date DESC
+        LIMIT 25
+        """,
+        (site_id,),
+    ).fetchall()
+    recon_agg = conn.execute(
+        """
+        SELECT COUNT(*) AS total_days,
+               SUM(CASE WHEN flagged = 1 THEN 1 ELSE 0 END) AS flagged_days,
+               MAX(ABS(drift_pct)) AS max_drift_pct
+        FROM meter_reconciliation
+        WHERE site_id = ?
+        """,
+        (site_id,),
+    ).fetchone()
+    pq_agg = conn.execute(
+        """
+        SELECT COUNT(*) AS total_events,
+               SUM(CASE WHEN category = 'DATA_GAP' THEN 1 ELSE 0 END) AS gap_events
+        FROM grid_pq_events
+        WHERE site_id = ?
+        """,
+        (site_id,),
+    ).fetchone()
+    cand_cnt = conn.execute(
+        "SELECT COUNT(*) AS pending FROM wash_candidates WHERE site_id = ? AND status = 'PENDING'",
+        (site_id,),
+    ).fetchone()
+    wash_cnt = conn.execute(
+        "SELECT COUNT(*) AS total, MAX(cleaned_at) AS latest_wash FROM cleaning_events WHERE site_id = ?",
+        (site_id,),
+    ).fetchone()
+    conn.close()
+
+    return {
+        "site_id": site_id,
+        "ac_capacity_kw": float(plant["ac_capacity_kw"] or 2520.0),
+        "days_since_wash": int(plant["days_since_last_wash"] or 0),
+        "latest_soiling_pct": round(float(latest_tel["estimated_soiling_loss"] or 0.0) * 100.0, 2)
+        if latest_tel
+        else float(plant["current_soiling_loss_pct"] or 0.0),
+        "telemetry_rows": int(tel_agg["row_count"] or 0),
+        "date_range": {
+            "start": tel_agg["start_ts"] if tel_agg else None,
+            "end": tel_agg["end_ts"] if tel_agg else None,
+        },
+        "weather_tag_counts": {r["weather_tag"]: int(r["cnt"]) for r in tag_rows},
+        "flagged_days": [
+            {
+                "date": r["date"],
+                "weather_tag": r["weather_tag"],
+                "day_samples": int(r["day_samples"] or 0),
+                "register_gap_kwh": float(r["reg_gap_kwh"] or 0.0),
+                "export_kwh": float(r["export_kwh"] or 0.0),
+            }
+            for r in flagged_rows
+        ],
+        "meter_reconciliation": {
+            "total_days": int(recon_agg["total_days"] or 0) if recon_agg else 0,
+            "flagged_days": int(recon_agg["flagged_days"] or 0) if recon_agg else 0,
+            "max_drift_pct": round(float(recon_agg["max_drift_pct"] or 0.0), 3) if recon_agg else 0.0,
+        },
+        "grid_pq_events_count": int(pq_agg["total_events"] or 0) if pq_agg else 0,
+        "data_gap_events_count": int(pq_agg["gap_events"] or 0) if pq_agg else 0,
+        "pending_wash_candidates": int(cand_cnt["pending"] or 0) if cand_cnt else 0,
+        "confirmed_washes_count": int(wash_cnt["total"] or 0) if wash_cnt else 0,
+        "latest_confirmed_wash": wash_cnt["latest_wash"] if wash_cnt else plant["last_wash_at"],
+    }
+
+
+class WashCandidateActionRequest(BaseModel):
+    action: str = Field(..., pattern="^(confirm|dismiss)$")
+
+
+@app.get("/api/plants/{plant_id}/diagnostics")
+def get_plant_diagnostics(
+    plant_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """Return Main vs. Check meter reconciliation, Grid PQ & downtime gap logs, and wash candidates."""
+    _require_plant_access(plant_id, current_user["id"])
+    conn = get_db_conn()
+
+    recon_rows = conn.execute(
+        """
+        SELECT date, main_export_kwh, check_export_kwh, drift_kwh, drift_pct, flagged
+        FROM meter_reconciliation
+        WHERE site_id = ?
+        ORDER BY date ASC
+        """,
+        (plant_id,),
+    ).fetchall()
+
+    pq_all = conn.execute(
+        """
+        SELECT id, timestamp, category, severity, metric_value, unit, detail
+        FROM grid_pq_events
+        WHERE site_id = ?
+        ORDER BY timestamp DESC
+        """,
+        (plant_id,),
+    ).fetchall()
+
+    incomplete_rows = conn.execute(
+        """
+        SELECT date, weather_tag, day_samples, expected_samples, export_kwh, reg_gap_kwh
+        FROM daily_weather_tags
+        WHERE site_id = ? AND (incomplete = 1 OR reg_gap_kwh > 0)
+        ORDER BY date DESC
+        """,
+        (plant_id,),
+    ).fetchall()
+
+    cand_rows = conn.execute(
+        """
+        SELECT candidate_date, prev_date, jump_pct, rain_mm, status
+        FROM wash_candidates
+        WHERE site_id = ?
+        ORDER BY candidate_date DESC
+        """,
+        (plant_id,),
+    ).fetchall()
+    conn.close()
+
+    recon_list = [
+        {
+            "date": r["date"],
+            "main_export_kwh": round(float(r["main_export_kwh"] or 0.0), 1),
+            "check_export_kwh": round(float(r["check_export_kwh"] or 0.0), 1),
+            "drift_kwh": round(float(r["drift_kwh"] or 0.0), 1),
+            "drift_pct": round(float(r["drift_pct"] or 0.0), 3),
+            "flagged": bool(r["flagged"]),
+        }
+        for r in recon_rows
+    ]
+    total_main = sum(x["main_export_kwh"] for x in recon_list)
+    total_check = sum(x["check_export_kwh"] for x in recon_list)
+    abs_drifts = [abs(x["drift_pct"]) for x in recon_list]
+    recon_summary = {
+        "total_days": len(recon_list),
+        "flagged_days": sum(1 for x in recon_list if x["flagged"]),
+        "avg_drift_pct": round(sum(abs_drifts) / len(abs_drifts), 3) if abs_drifts else 0.0,
+        "max_drift_pct": round(max(abs_drifts), 3) if abs_drifts else 0.0,
+        "total_main_kwh": round(total_main, 1),
+        "total_check_kwh": round(total_check, 1),
+        "total_drift_kwh": round(total_main - total_check, 1),
+    }
+
+    pq_events = []
+    data_gaps = []
+    freq_vals = []
+    pf_vals = []
+    v_vals = []
+    cat_counts = {
+        "FREQUENCY_EXCURSION": 0,
+        "LOW_POWER_FACTOR": 0,
+        "VOLTAGE_IMBALANCE_OR_SAG": 0,
+        "DATA_GAP": 0,
+    }
+    for r in pq_all:
+        cat = str(r["category"])
+        cat_counts[cat] = cat_counts.get(cat, 0) + 1
+        item = {
+            "id": int(r["id"]),
+            "timestamp": r["timestamp"],
+            "category": cat,
+            "severity": r["severity"],
+            "metric_value": r["metric_value"],
+            "unit": r["unit"],
+            "detail": r["detail"],
+        }
+        if cat == "DATA_GAP":
+            data_gaps.append(item)
+        else:
+            pq_events.append(item)
+            val = r["metric_value"]
+            if val is not None:
+                if cat == "FREQUENCY_EXCURSION":
+                    freq_vals.append(float(val))
+                elif cat == "LOW_POWER_FACTOR":
+                    pf_vals.append(float(val))
+                elif cat == "VOLTAGE_IMBALANCE_OR_SAG":
+                    v_vals.append(float(val))
+
+    return {
+        "site_id": plant_id,
+        "meter_reconciliation": {
+            "summary": recon_summary,
+            "rows": recon_list,
+        },
+        "grid_pq_summary": {
+            "total_events": len(pq_events),
+            "frequency_excursions": cat_counts["FREQUENCY_EXCURSION"],
+            "low_pf_events": cat_counts["LOW_POWER_FACTOR"],
+            "voltage_events": cat_counts["VOLTAGE_IMBALANCE_OR_SAG"],
+            "data_gaps": cat_counts["DATA_GAP"],
+            "freq_min_hz": round(min(freq_vals), 2) if freq_vals else None,
+            "freq_max_hz": round(max(freq_vals), 2) if freq_vals else None,
+            "pf_min": round(min(pf_vals), 3) if pf_vals else None,
+            "v_min_v": round(min(v_vals), 1) if v_vals else None,
+        },
+        "grid_pq_events": pq_events[:150],
+        "data_gaps": data_gaps[:120],
+        "incomplete_days": [
+            {
+                "date": r["date"],
+                "weather_tag": r["weather_tag"],
+                "day_samples": int(r["day_samples"] or 0),
+                "expected_samples": int(r["expected_samples"] or 288),
+                "export_kwh": round(float(r["export_kwh"] or 0.0), 1),
+                "reg_gap_kwh": round(float(r["reg_gap_kwh"] or 0.0), 1),
+            }
+            for r in incomplete_rows
+        ],
+        "wash_candidates": [
+            {
+                "candidate_date": r["candidate_date"],
+                "prev_date": r["prev_date"],
+                "jump_pct": round(float(r["jump_pct"] or 0.0), 2),
+                "rain_mm": round(float(r["rain_mm"] or 0.0), 1),
+                "status": r["status"],
+            }
+            for r in cand_rows
+        ],
+    }
+
+
+@app.post("/api/plants/{plant_id}/wash-candidates/{candidate_date}/action")
+def act_on_wash_candidate(
+    plant_id: str,
+    candidate_date: str,
+    req: WashCandidateActionRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Confirm or dismiss an auto-detected >5% dry step-jump wash candidate."""
+    _require_plant_access(plant_id, current_user["id"])
+    conn = get_db_conn()
+    cand = conn.execute(
+        "SELECT candidate_date, jump_pct, status FROM wash_candidates WHERE site_id = ? AND candidate_date = ?",
+        (plant_id, candidate_date),
+    ).fetchone()
+    if not cand:
+        conn.close()
+        raise HTTPException(status_code=404, detail=f"Wash candidate {candidate_date} not found for {plant_id}.")
+
+    if req.action == "dismiss":
+        conn.execute(
+            "UPDATE wash_candidates SET status = 'DISMISSED' WHERE site_id = ? AND candidate_date = ?",
+            (plant_id, candidate_date),
+        )
+        conn.commit()
+        conn.close()
+        return {
+            "status": "DISMISSED",
+            "candidate_date": candidate_date,
+            "wash_logged": False,
+        }
+
+    conn.execute(
+        "UPDATE wash_candidates SET status = 'CONFIRMED' WHERE site_id = ? AND candidate_date = ?",
+        (plant_id, candidate_date),
+    )
+    wash_ts = f"{candidate_date}T18:00:00"
+    exists = conn.execute(
+        "SELECT id FROM cleaning_events WHERE site_id = ? AND cleaned_at LIKE ? LIMIT 1",
+        (plant_id, f"{candidate_date}%"),
+    ).fetchone()
+    if not exists:
+        conn.execute(
+            "INSERT INTO cleaning_events (site_id, cleaned_at, notes) VALUES (?, ?, ?)",
+            (
+                plant_id,
+                wash_ts,
+                f"Confirmed from auto wash-candidate detector (+{float(cand['jump_pct'] or 0.0):.1f}% dry step)",
+            ),
+        )
+
+    latest_wash = conn.execute(
+        "SELECT cleaned_at FROM cleaning_events WHERE site_id = ? ORDER BY cleaned_at DESC LIMIT 1",
+        (plant_id,),
+    ).fetchone()
+    latest_tel = conn.execute(
+        "SELECT timestamp FROM telemetry WHERE site_id = ? ORDER BY timestamp DESC LIMIT 1",
+        (plant_id,),
+    ).fetchone()
+    latest_wash_at = latest_wash["cleaned_at"] if latest_wash else wash_ts
+    ref_ts = latest_tel["timestamp"] if latest_tel else datetime.now().isoformat(timespec="seconds")
+    days_since = _compute_days_since_wash(ref_ts, latest_wash_at)
+    conn.execute(
+        "UPDATE plants SET last_wash_at = ?, days_since_last_wash = ? WHERE plant_id = ?",
+        (latest_wash_at, days_since, plant_id),
+    )
+    conn.commit()
+    conn.close()
+    return {
+        "status": "CONFIRMED",
+        "candidate_date": candidate_date,
+        "wash_logged": True,
+        "latest_wash_at": latest_wash_at,
+        "days_since_wash": days_since,
+    }
+
+
+@app.get("/api/plants/{plant_id}/report")
+def get_owner_monthly_report(
+    plant_id: str,
+    month: str = "2026-12",
+    tariff_inr_per_kwh: float = Query(6.5, gt=0.0, le=50.0),
+    current_user: dict = Depends(get_current_user),
+):
+    """Build Owner's Monthly Performance, Loss Attribution, Wash ROI, and Grid Health Report."""
+    plant = _require_plant_access(plant_id, current_user["id"])
+    ac_kw = float(plant["ac_capacity_kw"] or 2520.0)
+    system_scale = float(plant["system_scale"] or round(ac_kw / 4.2, 2))
+    effective_pr = _plant_effective_pr(plant)
+    wash_cost_inr = float(plant["wash_cost_inr"] or 15000.0)
+    month_clean = str(month or "all").strip()
+    like_prefix = "%" if month_clean.lower() == "all" else f"{month_clean}%"
+
+    conn = get_db_conn()
+    avail_rows = conn.execute(
+        "SELECT DISTINCT substr(timestamp, 1, 7) AS ym FROM telemetry WHERE site_id = ? ORDER BY ym DESC",
+        (plant_id,),
+    ).fetchall()
+    tel_rows = conn.execute(
+        """
+        SELECT timestamp, measured_power_kw, expected_clean_kw, measured_ghi,
+               estimated_soiling_loss, quality_flag
+        FROM telemetry
+        WHERE site_id = ? AND timestamp LIKE ?
+        ORDER BY timestamp ASC
+        """,
+        (plant_id, like_prefix),
+    ).fetchall()
+    tag_rows = conn.execute(
+        """
+        SELECT date, weather_tag, incomplete, export_kwh, reg_gap_kwh, peak_kw
+        FROM daily_weather_tags
+        WHERE site_id = ? AND date LIKE ?
+        ORDER BY date ASC
+        """,
+        (plant_id, like_prefix),
+    ).fetchall()
+    wash_rows = conn.execute(
+        "SELECT id, cleaned_at, notes FROM cleaning_events WHERE site_id = ? ORDER BY cleaned_at DESC",
+        (plant_id,),
+    ).fetchall()
+    recon_rows = conn.execute(
+        """
+        SELECT date, main_export_kwh, check_export_kwh, drift_kwh, drift_pct, flagged
+        FROM meter_reconciliation
+        WHERE site_id = ? AND date LIKE ?
+        ORDER BY date ASC
+        """,
+        (plant_id, like_prefix),
+    ).fetchall()
+    pq_rows = conn.execute(
+        """
+        SELECT category, metric_value
+        FROM grid_pq_events
+        WHERE site_id = ? AND timestamp LIKE ?
+        """,
+        (plant_id, like_prefix),
+    ).fetchall()
+    conn.close()
+
+    tag_map = {str(r["date"])[:10]: dict(r) for r in tag_rows}
+    day_buckets: dict[str, dict] = {}
+    for r in tel_rows:
+        d_str = str(r["timestamp"])[:10]
+        b = day_buckets.setdefault(
+            d_str,
+            {
+                "actual_kwh": 0.0,
+                "clean_kwh": 0.0,
+                "peak_kw": 0.0,
+                "valid_loss": None,
+                "last_loss": 0.0,
+            },
+        )
+        act_kw = float(r["measured_power_kw"] or 0.0) * system_scale
+        cln_kw = float(r["expected_clean_kw"] or 0.0) * system_scale * effective_pr
+        b["actual_kwh"] += act_kw
+        b["clean_kwh"] += cln_kw
+        b["peak_kw"] = max(b["peak_kw"], act_kw)
+        loss_val = float(r["estimated_soiling_loss"] or 0.0)
+        b["last_loss"] = loss_val
+        if str(r["quality_flag"] or "VALID") == "VALID":
+            b["valid_loss"] = loss_val
+
+    daily_log = []
+    total_actual_kwh = 0.0
+    soiling_loss_kwh = 0.0
+    weather_haze_loss_kwh = 0.0
+    meter_gap_kwh = 0.0
+    weather_breakdown: dict[str, int] = {}
+    peak_kw = 0.0
+    complete_days = 0
+
+    for d_str in sorted(day_buckets.keys()):
+        b = day_buckets[d_str]
+        meta = tag_map.get(d_str, {})
+        wtag = str(meta.get("weather_tag") or "Clear")
+        weather_breakdown[wtag] = weather_breakdown.get(wtag, 0) + 1
+        incomplete = bool(meta.get("incomplete")) or wtag == "Incomplete"
+        if not incomplete:
+            complete_days += 1
+
+        day_actual = float(meta["export_kwh"]) if meta.get("export_kwh") else b["actual_kwh"]
+        day_peak = float(meta["peak_kw"]) if meta.get("peak_kw") else b["peak_kw"]
+        reg_gap = float(meta.get("reg_gap_kwh") or 0.0)
+        loss_ratio = float(b["valid_loss"] if b["valid_loss"] is not None else b["last_loss"])
+
+        total_actual_kwh += day_actual
+        peak_kw = max(peak_kw, day_peak)
+        meter_gap_kwh += reg_gap
+
+        if not incomplete and b["clean_kwh"] > 0:
+            day_soil_kwh = b["clean_kwh"] * loss_ratio
+            shortfall_kwh = max(0.0, b["clean_kwh"] - day_actual)
+            if wtag in ("Overcast", "Partly Cloudy", "Morning Haze"):
+                weather_haze_loss_kwh += max(0.0, shortfall_kwh - day_soil_kwh)
+            soiling_loss_kwh += day_soil_kwh
+
+        daily_log.append(
+            {
+                "date": d_str,
+                "weather_tag": wtag,
+                "actual_kwh": round(day_actual, 1),
+                "specific_yield": round(day_actual / ac_kw, 2) if ac_kw > 0 else 0.0,
+                "peak_kw": round(day_peak, 1),
+                "soiling_pct": round(loss_ratio * 100.0, 2),
+                "reg_gap_kwh": round(reg_gap, 1),
+            }
+        )
+
+    days_covered = len(daily_log)
+    daily_avg_spec = round((total_actual_kwh / max(1, days_covered)) / ac_kw, 2) if ac_kw > 0 else 0.0
+
+    rec_res = None
+    try:
+        rec_res = _compute_recommendation(
+            plant_id,
+            cleaning_cost_inr=wash_cost_inr,
+            tariff_inr_per_kwh=tariff_inr_per_kwh,
+            system_scale=system_scale,
+        )
+    except Exception:
+        rec_res = None
+
+    recon_drifts = [abs(float(r["drift_pct"] or 0.0)) for r in recon_rows]
+    cat_counts = {"FREQUENCY_EXCURSION": 0, "LOW_POWER_FACTOR": 0, "VOLTAGE_IMBALANCE_OR_SAG": 0, "DATA_GAP": 0}
+    v_vals = []
+    for r in pq_rows:
+        cat = str(r["category"])
+        cat_counts[cat] = cat_counts.get(cat, 0) + 1
+        if cat == "VOLTAGE_IMBALANCE_OR_SAG" and r["metric_value"] is not None:
+            v_vals.append(float(r["metric_value"]))
+
+    return {
+        "site_id": plant_id,
+        "site_name": plant["site_name"] or "MS Mehriya Green Energy Private Limited",
+        "city": plant["city"] or "jodhpur",
+        "month": month_clean,
+        "available_months": [r["ym"] for r in avail_rows if r["ym"]] + ["all"],
+        "ac_capacity_kw": ac_kw,
+        "dc_capacity_kwp": 3000.0,
+        "clean_baseline_pr": round(effective_pr, 4),
+        "tariff_inr_per_kwh": tariff_inr_per_kwh,
+        "wash_cost_inr": wash_cost_inr,
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "executive_kpis": {
+            "total_actual_kwh": round(total_actual_kwh, 1),
+            "total_actual_mwh": round(total_actual_kwh / 1000.0, 2),
+            "specific_yield_kwh_per_kwp": round(total_actual_kwh / ac_kw, 1) if ac_kw > 0 else 0.0,
+            "daily_avg_specific_yield": daily_avg_spec,
+            "peak_kw": round(peak_kw, 1),
+            "days_covered": days_covered,
+            "complete_days": complete_days,
+            "estimated_revenue_inr": round(total_actual_kwh * tariff_inr_per_kwh, 2),
+        },
+        "loss_attribution": {
+            "soiling_loss_kwh": round(soiling_loss_kwh, 1),
+            "soiling_loss_inr": round(soiling_loss_kwh * tariff_inr_per_kwh, 2),
+            "weather_haze_loss_kwh": round(weather_haze_loss_kwh, 1),
+            "weather_haze_loss_inr": round(weather_haze_loss_kwh * tariff_inr_per_kwh, 2),
+            "meter_gap_kwh": round(meter_gap_kwh, 1),
+            "weather_breakdown": weather_breakdown,
+        },
+        "wash_summary": {
+            "days_since_last_wash": int(plant["days_since_last_wash"] or 0),
+            "current_soiling_pct": round(float(plant["current_soiling_loss_pct"] or 0.0), 2),
+            "recommended_date": rec_res.get("recommended_date") if rec_res else None,
+            "recommendation_label": rec_res.get("recommendation") if rec_res else "Hold / Monitor",
+            "wash_cost_inr": wash_cost_inr,
+            "projected_14d_bleed_inr": rec_res.get("projected_14d_uncleaned_loss_inr", 0.0) if rec_res else 0.0,
+            "estimated_net_savings_inr": rec_res.get("estimated_net_savings_inr", 0.0) if rec_res else 0.0,
+            "cleaning_events": [dict(r) for r in wash_rows],
+        },
+        "grid_and_meters": {
+            "total_days": len(recon_rows),
+            "flagged_days": sum(1 for r in recon_rows if r["flagged"]),
+            "max_drift_pct": round(max(recon_drifts), 3) if recon_drifts else 0.0,
+            "total_main_kwh": round(sum(float(r["main_export_kwh"] or 0.0) for r in recon_rows), 1),
+            "total_check_kwh": round(sum(float(r["check_export_kwh"] or 0.0) for r in recon_rows), 1),
+            "frequency_excursions": cat_counts["FREQUENCY_EXCURSION"],
+            "low_pf_events": cat_counts["LOW_POWER_FACTOR"],
+            "voltage_events": cat_counts["VOLTAGE_IMBALANCE_OR_SAG"],
+            "data_gaps": cat_counts["DATA_GAP"],
+            "v_min_v": round(min(v_vals), 1) if v_vals else None,
+        },
+        "daily_log": daily_log,
+        "data_notes": [
+            "Solar irradiance & ambient dust sourced from Open-Meteo historical archive / satellite model (Asia/Kolkata IST) because no on-site POA pyranometer feed is connected.",
+            f"Clean-sky reference computed via pvlib ModelChain scaled to {ac_kw:,.0f} kW AC with effective baseline PR = {effective_pr * 100:.1f}% (dc/wiring/aging derating included).",
+            f"Financials use configured PPA tariff ₹{tariff_inr_per_kwh:.2f}/kWh and saved wash cost ₹{wash_cost_inr:,.0f}; Incomplete/Overcast days are excluded from soiling resets.",
+        ],
+    }

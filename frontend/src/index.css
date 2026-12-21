@@ -6106,3 +6106,32 @@ main.wrap {
   .bento-app-shell .an-bar-fill,
   .bento-app-shell .an-pr-arc { transition: none; }
 }
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
+  }
+  html,
+  body,
+  .bento-app-shell {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #0f172a !important;
+    min-height: auto !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .no-print,
+  .da-topbar,
+  .tab-bottom-nav,
+  .print\:hidden {
+    display: none !important;
+  }
+  .solglint-print-sheet {
+    box-shadow: none !important;
+    border-radius: 0 !important;
+    max-width: none !important;
+    padding: 0 !important;
+  }
+}

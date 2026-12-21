@@ -26,8 +26,10 @@ import {
   Satellite,
   CalendarClock,
   TrendingUp,
+  SlidersHorizontal,
+  FileText,
 } from "lucide-react";
-import { day, fmt, money } from "./economics";
+import { day, fmt, money, project } from "./economics";
 import { KineticChartFrame, KineticSparkline } from "./Kinetic";
 import { useInViewOnce } from "./useInViewOnce";
 import solarHeroImg from "./assets/solar-hero.jpg";
@@ -279,6 +281,7 @@ export function OverviewBento({
   onOpenWashModal,
   onOpenForecast,
   onOpenInverters,
+  onOpenReport,
   animateEntrance: _animateEntrance = false,
 }) {
   const [hoveredBar, setHoveredBar] = useState(null);
@@ -439,6 +442,12 @@ export function OverviewBento({
                 <button type="button" className="ov2-btn-ghost" onClick={onOpenForecast}>
                   <span>14-day forecast</span>
                   <ArrowRight className="w-4 h-4" />
+                </button>
+              )}
+              {onOpenReport && (
+                <button type="button" className="ov2-btn-ghost" onClick={onOpenReport}>
+                  <FileText className="w-4 h-4" />
+                  <span>Export Report</span>
                 </button>
               )}
             </div>
@@ -818,6 +827,20 @@ function ForecastChartTooltip({ active, payload }) {
         <span>Soiling loss</span>
         <strong>{fmt(pct, 2)}%</strong>
       </div>
+      {r.weather_tag && (
+        <div className="flex justify-between gap-4">
+          <span>Sky condition</span>
+          <strong className="text-[#80CBC4]">{r.weather_tag}</strong>
+        </div>
+      )}
+      {r.p10_soiling_pct != null && r.p90_soiling_pct != null && (
+        <div className="flex justify-between gap-4">
+          <span>P10–P90 band</span>
+          <strong className="text-amber-300 tabular-nums">
+            {fmt(r.p10_soiling_pct, 2)}% – {fmt(r.p90_soiling_pct, 2)}%
+          </strong>
+        </div>
+      )}
       {r.pm10 != null && (
         <div className="flex justify-between gap-4">
           <span>PM10</span>
@@ -880,16 +903,24 @@ export function ForecastChartCard({ daily, plan, forecast, status, hours }) {
   const [showPower, setShowPower] = useState(true);
   const histTail = (daily || []).slice(-10);
   const fcRows = plan?.rows || [];
+  const fcDayMap = Object.fromEntries((forecast?.days || []).map((x) => [x.date, x]));
+  const backtest = forecast?.backtest || plan?.backtest;
   const washIdx = plan?.date ? fcRows.findIndex((r) => r.date === plan.date) : -1;
 
   const combined = [];
   histTail.forEach((d, idx) => {
     const isBridge = idx === histTail.length - 1 && fcRows.length > 0;
+    const pct = Number(d.soiling_pct);
     combined.push({
       date: d.date,
-      hist_soiling_pct: Number(d.soiling_pct),
-      pred_soiling_pct: isBridge ? Number(d.soiling_pct) : null,
+      hist_soiling_pct: pct,
+      pred_soiling_pct: isBridge ? pct : null,
+      p10_soiling_pct: isBridge ? pct : null,
+      p90_soiling_pct: isBridge ? pct : null,
+      band_base: isBridge ? pct : null,
+      band_span: isBridge ? 0 : null,
       roi_shaded: null,
+      weather_tag: d.weather_tag || "Clear",
       pm10: d.avg_pm10,
       rain_mm: d.rain_mm,
     });
@@ -897,11 +928,20 @@ export function ForecastChartCard({ daily, plan, forecast, status, hours }) {
 
   fcRows.forEach((r, idx) => {
     const afterWash = washIdx >= 0 && idx >= washIdx;
+    const rawFc = fcDayMap[r.date] || r;
+    const pred = Number(r.predicted_soiling_pct);
+    const p10 = rawFc.p10_soiling_pct != null ? Number(rawFc.p10_soiling_pct) : null;
+    const p90 = rawFc.p90_soiling_pct != null ? Number(rawFc.p90_soiling_pct) : null;
     combined.push({
       date: r.date,
       hist_soiling_pct: null,
-      pred_soiling_pct: Number(r.predicted_soiling_pct),
-      roi_shaded: afterWash ? Number(r.predicted_soiling_pct) : null,
+      pred_soiling_pct: pred,
+      p10_soiling_pct: p10,
+      p90_soiling_pct: p90,
+      band_base: p10,
+      band_span: p10 != null && p90 != null ? Math.max(0, Number((p90 - p10).toFixed(2))) : null,
+      roi_shaded: afterWash ? pred : null,
+      weather_tag: rawFc.natural_rain_wash ? "Rain Wash" : "Forecast Clear",
       pm10: r.forecast_pm10,
       rain_mm: r.forecast_rain_mm,
     });
@@ -920,6 +960,15 @@ export function ForecastChartCard({ daily, plan, forecast, status, hours }) {
           <p className="da-card-sub">
             {forecast?.model_source || status?.model_source || "XGBoost Soiling Forecaster"} · Historical
             accumulation &amp; predicted dust curve
+            {backtest && (
+              <>
+                {" "}
+                &middot;{" "}
+                <span className="inline-flex items-center gap-1 rounded-full bg-[#4DB6AC]/15 border border-[#4DB6AC]/35 px-2 py-0.5 text-[11px] font-semibold text-[#80CBC4] tabular-nums">
+                  MAE &plusmn;{fmt(backtest.mae_pct, 2)}% ({backtest.days_evaluated} clear days)
+                </span>
+              </>
+            )}
           </p>
         </div>
         {plan?.date && (
@@ -944,6 +993,10 @@ export function ForecastChartCard({ daily, plan, forecast, status, hours }) {
               <linearGradient id="tabRoiGreen" x1="0" y1="0" x2="0" y2="1">
                 <stop offset="0%" stopColor="#10b981" stopOpacity={0.34} />
                 <stop offset="100%" stopColor="#10b981" stopOpacity={0.05} />
+              </linearGradient>
+              <linearGradient id="p10p90BandGrad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#fbbf24" stopOpacity={0.22} />
+                <stop offset="100%" stopColor="#fbbf24" stopOpacity={0.08} />
               </linearGradient>
             </defs>
             <CartesianGrid stroke="#1e293b" strokeDasharray="3 4" vertical={false} />
@@ -977,6 +1030,28 @@ export function ForecastChartCard({ daily, plan, forecast, status, hours }) {
                 {...chartAnim}
               />
             )}
+            <Area
+              type="monotone"
+              dataKey="band_base"
+              stackId="p10p90"
+              stroke="none"
+              fill="transparent"
+              connectNulls={false}
+              isAnimationActive={false}
+              tooltipType="none"
+            />
+            <Area
+              type="monotone"
+              dataKey="band_span"
+              stackId="p10p90"
+              stroke="#fbbf24"
+              strokeOpacity={0.28}
+              strokeWidth={1}
+              fill="url(#p10p90BandGrad)"
+              connectNulls={false}
+              isAnimationActive={false}
+              tooltipType="none"
+            />
             <Area
               type="monotone"
               dataKey="hist_soiling_pct"
@@ -1086,11 +1161,68 @@ function BreakevenTooltip({ active, payload }) {
   );
 }
 
-export function BreakevenCrossingCard({ plan, cost }) {
-  const washCostInr = Number(plan?.washCostInr ?? cost ?? 0);
-  const fcRows = plan?.rows || [];
+export function BreakevenCrossingCard({
+  plan,
+  cost,
+  tariff = 6.5,
+  rec,
+  site,
+  demo,
+  setDraft,
+  request,
+  refresh,
+}) {
+  const baseWashCost = Number(plan?.washCostInr ?? cost ?? 15000);
+  const baseTariff = Number(tariff || 6.5);
+  const [simTariff, setSimTariff] = useState(null);
+  const [simCost, setSimCost] = useState(null);
+  const [dustMult, setDustMult] = useState(1.0);
+  const [saveBusy, setSaveBusy] = useState(false);
+  const [saveNote, setSaveNote] = useState("");
+
+  const activeTariff = simTariff ?? baseTariff;
+  const activeCost = simCost ?? baseWashCost;
+  const isSimulated =
+    simTariff !== null || simCost !== null || Math.abs(dustMult - 1.0) > 1e-6;
+
+  const sourceRows = rec?.daily_economics?.length ? rec.daily_economics : plan?.rows || [];
+  const startLossPct =
+    sourceRows.length > 0
+      ? Math.max(
+          0,
+          Number(sourceRows[0].predicted_soiling_pct || 0) -
+            Number(sourceRows[0].predicted_daily_delta_pct || 0),
+        )
+      : 0;
+
+  const scaledRows =
+    Math.abs(dustMult - 1.0) < 1e-6
+      ? sourceRows
+      : sourceRows.map((r) => {
+          const cleanKwh = Number(r.expected_clean_kwh || 0);
+          const origPct = Number(r.predicted_soiling_pct || 0);
+          const scaledPct = r.natural_rain_wash
+            ? origPct
+            : Math.min(60, Math.max(0, startLossPct + (origPct - startLossPct) * dustMult));
+          const lostKwh =
+            cleanKwh > 0
+              ? cleanKwh * Math.max(0, scaledPct / 100 - 0.002)
+              : Number(r.predicted_lost_kwh || 0) * dustMult;
+          return {
+            ...r,
+            predicted_soiling_pct: Number(scaledPct.toFixed(2)),
+            predicted_lost_kwh: Number(Math.max(0, lostKwh).toFixed(2)),
+          };
+        });
+
+  const activePlan = isSimulated
+    ? project(scaledRows, activeCost, activeTariff, null)
+    : plan;
+
+  const washCostInr = Number(activePlan?.washCostInr ?? activeCost ?? 0);
+  const fcRows = activePlan?.rows || [];
   const breakevenDate =
-    plan?.breakevenDate ??
+    activePlan?.breakevenDate ??
     fcRows.find((r) => Number(r.cumulative_loss_inr || 0) >= washCostInr)?.date ??
     null;
   const breakevenRow = breakevenDate
@@ -1108,6 +1240,32 @@ export function BreakevenCrossingCard({ plan, cost }) {
     };
   });
 
+  async function handleSaveSettings() {
+    if (demo || saveBusy) return;
+    setSaveBusy(true);
+    setSaveNote("");
+    try {
+      await request(
+        `/api/plants/${encodeURIComponent(site)}/wash-cost`,
+        { wash_cost_inr: activeCost },
+        "PATCH",
+      );
+      setDraft?.((d) => ({
+        ...d,
+        cost: String(activeCost),
+        tariff: String(activeTariff.toFixed(2)),
+      }));
+      setSimCost(null);
+      setSimTariff(null);
+      setSaveNote(`Saved ${money(activeCost)} wash cost & ₹${fmt(activeTariff, 2)}/kWh tariff.`);
+      await refresh?.();
+    } catch (err) {
+      setSaveNote(err?.message || "Failed to save simulated settings.");
+    } finally {
+      setSaveBusy(false);
+    }
+  }
+
   return (
     <section className="da-card da-panel ov2-rise" style={{ animationDelay: "90ms" }}>
       <div className="da-card-head">
@@ -1119,7 +1277,8 @@ export function BreakevenCrossingCard({ plan, cost }) {
             Cumulative Loss (₹) vs. Wash Cost
           </h2>
           <p className="da-card-sub">
-            14-day revenue bleed crossover against saved wash cost ({money(washCostInr)})
+            14-day revenue bleed crossover against {isSimulated ? "simulated" : "saved"} wash cost (
+            {money(washCostInr)}) · Tariff ₹{fmt(activeTariff, 2)}/kWh · Dust {fmt(dustMult, 1)}x
           </p>
         </div>
         {breakevenRow ? (
@@ -1132,6 +1291,116 @@ export function BreakevenCrossingCard({ plan, cost }) {
             <i aria-hidden="true" />
             No break-even in 14d
           </span>
+        )}
+      </div>
+
+      {/* Live What-If Simulator */}
+      <div className="rounded-xl bg-white/[0.03] border border-white/10 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-300">
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[#F5B942]" />
+            Interactive What-If Economics Simulator
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {isSimulated && (
+              <button
+                type="button"
+                className="ov2-btn-ghost da-btn-sm"
+                onClick={() => {
+                  setSimTariff(null);
+                  setSimCost(null);
+                  setDustMult(1.0);
+                  setSaveNote("");
+                }}
+              >
+                Reset to Saved
+              </button>
+            )}
+            {!demo && (
+              <button
+                type="button"
+                className="ov2-btn-primary da-btn-sm"
+                disabled={saveBusy}
+                onClick={handleSaveSettings}
+              >
+                {saveBusy ? "Saving…" : "Save to Plant Settings"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <label className="space-y-1 text-xs">
+            <div className="flex justify-between text-slate-300">
+              <span>PPA Tariff</span>
+              <strong className="text-white tabular-nums">₹{fmt(activeTariff, 2)}/kWh</strong>
+            </div>
+            <input
+              type="range"
+              min="2.5"
+              max="10.0"
+              step="0.1"
+              value={Math.min(10, Math.max(2.5, activeTariff))}
+              onChange={(e) => setSimTariff(Number(e.target.value))}
+              className="w-full accent-[#F5B942]"
+              aria-label="What-If PPA Tariff"
+            />
+          </label>
+
+          <label className="space-y-1 text-xs">
+            <div className="flex justify-between text-slate-300">
+              <span>Wash Cost</span>
+              <strong className="text-white tabular-nums">{money(activeCost)}</strong>
+            </div>
+            <input
+              type="range"
+              min="5000"
+              max="40000"
+              step="500"
+              value={Math.min(40000, Math.max(5000, activeCost))}
+              onChange={(e) => setSimCost(Number(e.target.value))}
+              className="w-full accent-[#F5B942]"
+              aria-label="What-If Wash Cost"
+            />
+          </label>
+
+          <label className="space-y-1 text-xs">
+            <div className="flex justify-between text-slate-300">
+              <span>Dust Multiplier</span>
+              <strong className="text-[#F5B942] tabular-nums">{fmt(dustMult, 1)}x</strong>
+            </div>
+            <input
+              type="range"
+              min="0.5"
+              max="2.0"
+              step="0.1"
+              value={dustMult}
+              onChange={(e) => setDustMult(Number(e.target.value))}
+              className="w-full accent-[#F5B942]"
+              aria-label="What-If Dust Multiplier"
+            />
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs text-slate-300 tabular-nums border-t border-white/10">
+          <span>
+            14d Unwashed Loss:{" "}
+            <strong className="text-white">{money(activePlan?.uncleanedLoss || 0)}</strong>
+          </span>
+          <span>
+            Recommended Wash:{" "}
+            <strong className="text-white">{activePlan?.date ? day(activePlan.date, true) : "Hold / Wait"}</strong>
+          </span>
+          <span>
+            Projected Net Gain:{" "}
+            <strong className="text-[#80CBC4]">{money(activePlan?.savings || 0)}</strong>
+          </span>
+        </div>
+
+        {saveNote && (
+          <p className="text-xs text-[#80CBC4]" role="status">
+            {saveNote}
+          </p>
         )}
       </div>
 

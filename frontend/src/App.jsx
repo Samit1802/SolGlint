@@ -16,11 +16,17 @@ import {
 } from "lucide-react";
 import { utility, profiles, project, hourly, fmt } from "./economics";
 import { OverviewBento, ForecastChartCard, BreakevenCrossingCard } from "./Charts";
-import { ForecastRoiCard, InvertersWashLogTab, PlantSettingsTab } from "./Operations";
+import {
+  ForecastRoiCard,
+  InvertersWashLogTab,
+  PlantSettingsTab,
+  ExcelUploadDropzone,
+} from "./Operations";
 import { FleetRankingCard, WeatherCorrelationCard } from "./Analytics";
 import { Login, SolarCleanLogo } from "./Login";
 import { SolarBootSequence } from "./SolarBootSequence";
 import { ScrollProgressBar } from "./ScrollReveal";
+import { ReportView } from "./ReportView";
 import { useScrollProgressAndParallax } from "./useScrollProgress";
 import { GoldenHourBackdrop } from "./GoldenHourBackdrop";
 import { SolarSpectacle, SolarTicker } from "./SolarSpectacle";
@@ -39,7 +45,7 @@ const PROVIDERS = [
 const TABS = [
   { id: "overview", label: "Overview", mobileLabel: "Overview", icon: LayoutDashboard },
   { id: "forecast", label: "14-Day Forecast", mobileLabel: "Forecast", icon: TrendingUp },
-  { id: "inverters", label: "Inverters & Wash Log", mobileLabel: "Inverters", icon: Cpu },
+  { id: "inverters", label: "Grid, Meter & Wash Log", mobileLabel: "Grid & Wash", icon: Cpu },
   { id: "settings", label: "Plant Settings", mobileLabel: "Settings", icon: Settings },
 ];
 
@@ -88,14 +94,15 @@ function clearAuthToken() {
 async function request(path, body, method) {
   const token = localStorage.getItem(TOKEN_KEY);
   const headers = {};
+  const isFormData = typeof FormData !== "undefined" && body instanceof FormData;
   if (token) headers.Authorization = `Bearer ${token}`;
-  if (body) headers["Content-Type"] = "application/json";
+  if (body && !isFormData) headers["Content-Type"] = "application/json";
 
   const httpMethod = method || (body ? "POST" : "GET");
   const res = await fetch(
     API_BASE + path,
     body
-      ? { method: httpMethod, headers, body: JSON.stringify(body) }
+      ? { method: httpMethod, headers, body: isFormData ? body : JSON.stringify(body) }
       : { method: httpMethod, headers },
   );
   if (res.status === 401) {
@@ -173,6 +180,7 @@ function TopNav({
   activeTab,
   onSelectTab,
   onSync,
+  onOpenUpload,
   busy,
   onSignOut,
 }) {
@@ -224,6 +232,32 @@ function TopNav({
             <RefreshCw className={`w-3.5 h-3.5 ${busy ? "animate-spin" : ""}`} />
             <span>Sync</span>
           </button>
+
+          {onOpenUpload && (
+            <button
+              type="button"
+              className="da-navicon"
+              onClick={onOpenUpload}
+              title="Upload Solar LogIQ .xlsx"
+              aria-label="Upload Solar LogIQ Excel"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="w-4 h-4"
+                aria-hidden="true"
+              >
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="17 8 12 3 7 8" />
+                <line x1="12" y1="3" x2="12" y2="15" />
+              </svg>
+            </button>
+          )}
 
           <button
             type="button"
@@ -632,6 +666,7 @@ function Dashboard({
           onOpenWashModal={() => washDialogRef.current?.showModal()}
           onOpenForecast={() => setActiveTab("forecast")}
           onOpenInverters={() => setActiveTab("inverters")}
+          onOpenReport={() => setActiveTab("report")}
           animateEntrance={animateOverviewEntrance}
         />
       );
@@ -672,7 +707,17 @@ function Dashboard({
             status={status}
             hours={hours}
           />
-          <BreakevenCrossingCard plan={plan} cost={valid ? cost : baseCost} />
+          <BreakevenCrossingCard
+            plan={plan}
+            cost={valid ? cost : baseCost}
+            tariff={valid ? tariff : 6.5}
+            rec={rec}
+            site={site}
+            demo={demo}
+            setDraft={setDraft}
+            request={request}
+            refresh={refresh}
+          />
           <ForecastRoiCard
             {...{
               plan,
@@ -702,6 +747,8 @@ function Dashboard({
           demo={demo}
           status={status}
           manualLogs={manualLogs}
+          request={request}
+          refresh={refresh}
           onDeleteWash={async (washId) => {
             if (demo) return;
             await request(`/api/washes/${washId}`, undefined, "DELETE");
@@ -732,6 +779,7 @@ function Dashboard({
           refresh={refresh}
           demo={demo}
           onOpenConnect={onOpenConnect}
+          onOpenReport={() => setActiveTab("report")}
         />
       );
     }
@@ -757,50 +805,87 @@ function Dashboard({
         </div>
       )}
 
-      <SolarTicker site={site} status={status} plan={plan} forecast={forecast} />
-
-      {tabTransition && (
-        <span key={`flare-${activeTab}`} className="sp-tab-flare" aria-hidden="true" />
-      )}
-
-      <div className="tab-cylinder-stage">
-        {tabTransition && (
-          <div
-            key={`out-${tabTransition.prevTab}`}
-            className={`tab-cylinder-face ${
-              tabTransition.dir === "fwd" ? "tab-cylinder-out-fwd" : "tab-cylinder-out-bwd"
-            }`}
-            aria-hidden="true"
-          >
-            {renderTabContent(tabTransition.prevTab)}
+      {activeTab === "report" ? (
+        <ReportView
+          site={site}
+          tariff={valid ? tariff : 6.5}
+          cost={valid ? cost : baseCost}
+          demo={demo}
+          status={status}
+          history={history}
+          plan={plan}
+          request={request}
+          onBack={() => setActiveTab("overview")}
+        />
+      ) : (
+        <>
+          <div className="no-print">
+            <SolarTicker site={site} status={status} plan={plan} forecast={forecast} />
           </div>
-        )}
 
-        <div
-          key={`in-${activeTab}`}
-          className={
-            tabTransition
-              ? `tab-cylinder-face ${
-                  tabTransition.dir === "fwd" ? "tab-cylinder-in-fwd" : "tab-cylinder-in-bwd"
-                }`
-              : ""
-          }
-          onAnimationEnd={() => {
-            if (tabTransition) setTabTransition(null);
-          }}
-        >
-          <TabErrorBoundary key={activeTab}>
-            {renderTabContent(activeTab)}
-          </TabErrorBoundary>
-        </div>
-      </div>
+          {tabTransition && (
+            <span key={`flare-${activeTab}`} className="sp-tab-flare no-print" aria-hidden="true" />
+          )}
+
+          <div className="tab-cylinder-stage">
+            {tabTransition && (
+              <div
+                key={`out-${tabTransition.prevTab}`}
+                className={`tab-cylinder-face ${
+                  tabTransition.dir === "fwd" ? "tab-cylinder-out-fwd" : "tab-cylinder-out-bwd"
+                }`}
+                aria-hidden="true"
+              >
+                {renderTabContent(tabTransition.prevTab)}
+              </div>
+            )}
+
+            <div
+              key={`in-${activeTab}`}
+              className={
+                tabTransition
+                  ? `tab-cylinder-face ${
+                      tabTransition.dir === "fwd" ? "tab-cylinder-in-fwd" : "tab-cylinder-in-bwd"
+                    }`
+                  : ""
+              }
+              onAnimationEnd={() => {
+                if (tabTransition) setTabTransition(null);
+              }}
+            >
+              <TabErrorBoundary key={activeTab}>
+                {renderTabContent(activeTab)}
+              </TabErrorBoundary>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 }
 
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY));
-  const [activeTab, setActiveTab] = useState("overview");
+  const [activeTab, setActiveTabState] = useState(() =>
+    typeof window !== "undefined" && window.location.hash === "#/report" ? "report" : "overview",
+  );
+  function setActiveTab(nextTab) {
+    setActiveTabState(nextTab);
+    if (typeof window !== "undefined") {
+      if (nextTab === "report") {
+        window.history.replaceState(null, "", "#/report");
+      } else if (window.location.hash === "#/report") {
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      }
+    }
+  }
+  useEffect(() => {
+    const onHashChange = () => {
+      if (window.location.hash === "#/report") setActiveTabState("report");
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
   const [selectedSite, setSelectedSite] = useState(utility);
   const [systemProfile, setSystemProfile] = useState("utility");
   const [washBusy, setWashBusy] = useState(false);
@@ -813,6 +898,7 @@ export default function App() {
   const undoTimerRef = useRef(null);
   const connectDialog = useRef(null);
   const washDialog = useRef(null);
+  const uploadDialog = useRef(null);
   const profile = profiles[systemProfile];
   const { progress, scrolled } = useScrollProgressAndParallax();
 
@@ -942,9 +1028,11 @@ export default function App() {
 
   return (
     <div className="bento-app-shell relative">
-      <GoldenHourBackdrop />
-      <SolarSpectacle />
-      <ScrollProgressBar progress={progress} />
+      <div className="no-print">
+        <GoldenHourBackdrop />
+        <SolarSpectacle />
+        <ScrollProgressBar progress={progress} />
+      </div>
       {showPlantSyncOverlay && (
         <SolarBootSequence
           waitingForData={!data && !error}
@@ -972,6 +1060,7 @@ export default function App() {
         selectedSite={selectedSite}
         onSelectSite={handleSelectPlant}
         onSync={() => mutate()}
+        onOpenUpload={data?.demo ? undefined : () => uploadDialog.current?.showModal()}
         busy={isValidating}
         onSignOut={handleSignOut}
         scrolled={scrolled}
@@ -1037,7 +1126,7 @@ export default function App() {
             }}
           />
         ) : null}
-        <footer className="mt-12 border-t border-white/15 py-4 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-300">
+        <footer className="no-print mt-12 border-t border-white/15 py-4 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-300">
           <span>Solglint &bull; PV Soiling &amp; Wash Forecast &bull; Jodhpur 3 MW</span>
           <a
             href="tel:+917878137821"
@@ -1118,6 +1207,41 @@ export default function App() {
           </button>
         </div>
       )}
+
+      <dialog
+        ref={uploadDialog}
+        aria-labelledby="upload-xlsx-title"
+        onCancel={(e) => {
+          e.preventDefault();
+          uploadDialog.current?.close();
+        }}
+        className="w-full max-w-2xl rounded-2xl bg-[#141619] border border-white/15 p-6 text-slate-100 shadow-2xl backdrop:bg-slate-950/70"
+      >
+        <div className="flex items-start justify-between gap-4 mb-4">
+          <div>
+            <h3 id="upload-xlsx-title" className="text-lg font-semibold text-white">
+              Sync Solar LogIQ .xlsx Export
+            </h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Drop monthly site or meter Excel workbooks to ingest, classify weather &amp; PQ events, and recalculate losses.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="text-slate-400 hover:text-white p-1"
+            aria-label="Close Excel uploader"
+            onClick={() => uploadDialog.current?.close()}
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <ExcelUploadDropzone
+          site={site}
+          demo={data?.demo}
+          request={request}
+          refresh={() => mutate()}
+        />
+      </dialog>
 
       <MobileBottomNav activeTab={activeTab} onSelectTab={setActiveTab} />
     </div>
