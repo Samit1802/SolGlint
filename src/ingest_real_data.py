@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import sys
-from datetime import datetime
+from datetime import date, datetime
 
 import numpy as np
 import pandas as pd
@@ -50,6 +50,15 @@ SITE_FILES = [
     os.path.join(ROOT_DIR, "data", "raw", "MS_Mehriya_Green_Energy_Private_Limited-site-11-2026.xlsx"),
     os.path.join(ROOT_DIR, "data", "raw", "MS_Mehriya_Green_Energy_Private_Limited-site-12-2026.xlsx"),
 ]
+CONFIRMED_WASH_DATE = date(2026, 12, 19)
+CONFIRMED_WASH_ISO = "2026-12-19T18:00:00"
+CONFIRMED_WASH_NOTES = "Confirmed array wash — Dec 18–19, 2026 (3MW real site)"
+KNOWN_INCOMPLETE_DATES = {
+    date(2026, 11, 3),   # 0 kWh, 39 rows (00:00-03:10 IST)
+    date(2026, 11, 4),   # Started 11:45 IST (19,900 kWh unlogged gap from Nov 2)
+    date(2026, 12, 12),  # Partial afternoon telemetry (84 of 97 daytime intervals)
+    date(2026, 12, 13),  # Partial afternoon telemetry (87 of 97 daytime intervals)
+}
 
 
 def load_abt_main_meter(files: list[str]) -> pd.DataFrame:
@@ -156,17 +165,48 @@ def main() -> None:
     joined = df_weather.join(hourly_meter, how="inner")
     joined = joined[joined.index <= end_dt].copy()
 
-    # Clear stale test wash logs so only real baseline wash (2026-10-25) anchors the series
+    # Reconcile confirmed wash log: preserve initial Oct 25 wash + confirmed Dec 19 wash,
+    # removing any temporary test wash rows so days-since-wash anchors to Dec 19.
     conn.execute("DELETE FROM cleaning_events WHERE site_id = ? AND notes LIKE '%Manual water rinse%'", (SITE_ID,))
+    conn.execute("DELETE FROM cleaning_events WHERE site_id = ? AND cleaned_at LIKE '2026-12-18%'", (SITE_ID,))
+    has_oct_wash = conn.execute(
+        "SELECT 1 FROM cleaning_events WHERE site_id = ? AND cleaned_at LIKE '2026-10-25%' LIMIT 1",
+        (SITE_ID,),
+    ).fetchone()
+    if not has_oct_wash:
+        conn.execute(
+            "INSERT INTO cleaning_events (site_id, cleaned_at, notes) VALUES (?, ?, ?)",
+            (SITE_ID, "2026-10-25T18:00:00", "Field array wash — 3MW real site (Jodhpur)"),
+        )
+    has_dec_wash = conn.execute(
+        "SELECT 1 FROM cleaning_events WHERE site_id = ? AND cleaned_at LIKE '2026-12-19%' LIMIT 1",
+        (SITE_ID,),
+    ).fetchone()
+    if not has_dec_wash:
+        conn.execute(
+            "INSERT INTO cleaning_events (site_id, cleaned_at, notes) VALUES (?, ?, ?)",
+            (SITE_ID, CONFIRMED_WASH_ISO, CONFIRMED_WASH_NOTES),
+        )
+
+    # Check 5-min daytime interval completeness (09:00-17:00 IST, 97 intervals/day)
+    day_5m_counts = (
+        meter_5m.between_time("09:00", "17:00")["actual_kw"]
+        .groupby(lambda ts: ts.date())
+        .count()
+        .to_dict()
+    )
 
     # Daily energy-weighted soiling loss across VALID daytime hours (GHI >= 150)
-    # Filter overcast/low-irradiance days, smooth via 5-day rolling median + EWM,
-    # and enforce a monotonic non-decreasing trend between wash/rain events (> 2 mm).
+    # Exclude incomplete/corrupted days (2026-11-03, 2026-11-04, 2026-12-12, 2026-12-13)
+    # and heavy cloud days (2026-12-20), smooth within each wash epoch, and reset cleanly
+    # on confirmed wash (2026-12-19).
     joined["date"] = joined.index.date
     joined["clean_scaled_kw"] = joined["expected_clean_kw"] * SYSTEM_SCALE * effective_pr
 
     daily_records = []
     for day_date, grp in joined.groupby("date"):
+        day_5m_n = int(day_5m_counts.get(day_date, 0))
+        incomplete_day = (day_date in KNOWN_INCOMPLETE_DATES) or (day_5m_n < 95)
         valid = grp[
             (grp["shortwave_radiation"] >= 150.0)
             & (grp["clean_scaled_kw"] > 50.0)
@@ -178,11 +218,13 @@ def main() -> None:
         v_clean = float(valid["clean_scaled_kw"].sum())
         rain_mm = float(grp["precipitation"].sum())
         pm10_mean = float(grp["pm10"].mean())
-        raw_loss = float(np.clip(1.0 - (v_act / v_clean), 0.0, 0.50)) if v_clean > 0 else np.nan
+        raw_loss = float(np.clip(1.0 - (v_act / v_clean), 0.0, 0.50)) if (v_clean > 0 and not incomplete_day) else np.nan
         daily_records.append(
             {
                 "date": day_date,
                 "n_valid": n_valid,
+                "day_5m_n": day_5m_n,
+                "incomplete": incomplete_day,
                 "max_ghi": max_ghi,
                 "v_clean": v_clean,
                 "rain": rain_mm,
@@ -194,30 +236,63 @@ def main() -> None:
     daily_df = pd.DataFrame(daily_records).sort_values("date").reset_index(drop=True)
     daily_df["p90_clean"] = daily_df["v_clean"].rolling(15, min_periods=1, center=True).quantile(0.9)
     daily_df["clear_ok"] = (
-        (daily_df["n_valid"] >= 6)
+        (~daily_df["incomplete"])
+        & (daily_df["n_valid"] >= 6)
         & (daily_df["max_ghi"] >= 605.0)
         & (daily_df["v_clean"] >= 0.90 * daily_df["p90_clean"])
     )
     daily_df["clean_obs"] = np.where(daily_df["clear_ok"], daily_df["raw_loss"], np.nan)
-    daily_df["med5"] = daily_df["clean_obs"].rolling(5, min_periods=1).median().ffill().fillna(0.01)
-    daily_df["ewm5"] = daily_df["med5"].ewm(alpha=0.35, adjust=False).mean()
 
+    # Smooth independently within wash epochs (pre-wash < Dec 19 vs post-wash >= Dec 19)
+    # so pre-wash cumulative dust never bleeds into the post-wash trajectory.
     daily_loss_map: dict = {}
     raw_loss_map: dict = {}
     clear_ok_map: dict = {}
-    cur_loss = float(daily_df["med5"].iloc[0]) if len(daily_df) else 0.01
-    last_valid_daily_loss = cur_loss
+    incomplete_dates: set = set()
+    cur_loss = 0.01
+    last_valid_daily_loss = 0.01
+    post_wash_obs: list[float] = []
+
+    pre_mask = daily_df["date"] < CONFIRMED_WASH_DATE
+    if pre_mask.any():
+        pre_med = daily_df.loc[pre_mask, "clean_obs"].rolling(5, min_periods=1).median().ffill().fillna(0.01)
+        pre_ewm = pre_med.ewm(alpha=0.35, adjust=False).mean()
+        daily_df.loc[pre_mask, "med5"] = pre_med
+        daily_df.loc[pre_mask, "ewm5"] = pre_ewm
+        cur_loss = float(pre_med.iloc[0])
 
     for _, dr in daily_df.iterrows():
-        if dr["rain"] >= 2.0:
-            cur_loss = 0.002
-        elif cur_loss - float(dr["med5"]) > 0.05:
-            # Sustained 5-day rolling median recovery (> 5 pts) indicates an unlogged cleaning
-            cur_loss = max(0.002, float(dr["ewm5"]))
-        else:
-            pm_drift = 0.0012 if dr["pm10"] >= 45.0 else 0.0008
-            cur_loss = min(0.50, max(cur_loss + pm_drift, float(dr["ewm5"])))
         d_key = dr["date"]
+        if bool(dr["incomplete"]):
+            incomplete_dates.add(d_key)
+
+        if d_key == CONFIRMED_WASH_DATE:
+            # Confirmed Dec 18-19 panel wash resets post-wash soiling baseline to clean (0.20%)
+            cur_loss = 0.002
+            post_wash_obs = [0.002]
+        elif d_key > CONFIRMED_WASH_DATE:
+            pm_drift = 0.0012 if dr["pm10"] >= 45.0 else 0.0008
+            if dr["rain"] >= 2.0:
+                cur_loss = 0.002
+                post_wash_obs = [0.002]
+            elif bool(dr["clear_ok"]) and not pd.isna(dr["clean_obs"]):
+                post_wash_obs.append(float(dr["clean_obs"]))
+                med_post = float(np.median(post_wash_obs[-5:]))
+                ewm_post = 0.80 * cur_loss + 0.20 * med_post
+                cur_loss = min(0.50, max(cur_loss + pm_drift, ewm_post))
+            else:
+                # Overcast / incomplete day (e.g. heavy-cloud Dec 20): never distort baseline
+                cur_loss = min(0.50, cur_loss + pm_drift)
+        else:
+            if dr["rain"] >= 2.0:
+                cur_loss = 0.002
+            elif bool(dr["clear_ok"]) and (cur_loss - float(dr["med5"]) > 0.05):
+                cur_loss = max(0.002, float(dr["ewm5"]))
+            else:
+                pm_drift = 0.0012 if dr["pm10"] >= 45.0 else 0.0008
+                ewm_val = float(dr["ewm5"]) if pd.notna(dr.get("ewm5")) else cur_loss
+                cur_loss = min(0.50, max(cur_loss + pm_drift, ewm_val))
+
         daily_loss_map[d_key] = round(cur_loss, 4)
         raw_loss_map[d_key] = None if pd.isna(dr["raw_loss"]) else round(float(dr["raw_loss"]) * 100.0, 2)
         clear_ok_map[d_key] = bool(dr["clear_ok"])
@@ -237,6 +312,9 @@ def main() -> None:
 
         if ghi < 150.0 or clean_eff_unit <= 0.05:
             qflag = "NIGHT_IDLE"
+            est_loss = daily_loss_map.get(ts.date(), latest_valid_loss)
+        elif ts.date() in incomplete_dates:
+            qflag = "INCOMPLETE_DATA"
             est_loss = daily_loss_map.get(ts.date(), latest_valid_loss)
         elif meas_unit_kw < 0.15 * clean_eff_unit:
             qflag = "GRID_TRIP_OR_CURTAILMENT"
@@ -304,11 +382,12 @@ def main() -> None:
         SET ac_capacity_kw = ?,
             current_soiling_loss_pct = ?,
             days_since_last_wash = ?,
+            last_wash_at = ?,
             recalibrate_on_next_clean = 0,
             updated_at = ?
         WHERE plant_id = ?
         """,
-        (AC_CAPACITY_KW, round(latest_valid_loss * 100.0, 2), days_since_wash, latest_ts_iso, SITE_ID),
+        (AC_CAPACITY_KW, round(latest_valid_loss * 100.0, 2), days_since_wash, CONFIRMED_WASH_ISO, latest_ts_iso, SITE_ID),
     )
     conn.commit()
     conn.close()

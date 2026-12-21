@@ -94,8 +94,8 @@ SITE_CALIBRATIONS = {
         "winter_clean_peak_kw": 2120.0,
         "winter_clean_base_kw": round(2120.0 / 600.0, 4),  # 3.5333 kW on 5 kW base unit
         "winter_ghi_ref_wm2": 680.0,
-        "initial_wash_at": "2026-10-25T18:00:00",
-        "initial_wash_notes": "Field array wash — 3MW real site (Jodhpur)",
+        "initial_wash_at": "2026-12-19T18:00:00",
+        "initial_wash_notes": "Confirmed array wash — Dec 18–19, 2026 (3MW real site)",
     }
 }
 
