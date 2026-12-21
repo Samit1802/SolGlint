@@ -706,6 +706,8 @@ function Dashboard({
             forecast={forecast}
             status={status}
             hours={hours}
+            clearRefDate={history?.clear_ref_date}
+            clearRefPeakKw={history?.clear_ref_peak_kw}
           />
           <BreakevenCrossingCard
             plan={plan}

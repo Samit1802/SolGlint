@@ -863,25 +863,41 @@ function ForecastChartTooltip({ active, payload }) {
   );
 }
 
-function DiurnalTooltip({ active, payload }) {
+function DiurnalTooltip({ active, payload, clearRefDate }) {
   if (!active || !payload?.length) return null;
   const r = payload[0].payload;
+  const actual = Number(r.actual_kw || 0);
+  const twin = Number(r.clean_kw || 0);
+  const gap = Math.max(0, twin - actual);
+  const gapPct = twin > 1 ? (gap / twin) * 100 : 0;
   return (
     <div className="tip da-tip">
       <b>
         {day(r.date, true)} {r.time} IST
       </b>
       <div className="flex justify-between gap-4">
-        <span>Actual Power</span>
-        <strong className="text-amber-400">{fmt(r.actual_kw, 1)} kW</strong>
+        <span>Actual ABT Meter</span>
+        <strong className="text-[#4DB6AC] tabular-nums">{fmt(actual, 1)} kW</strong>
       </div>
       <div className="flex justify-between gap-4">
-        <span>Clean-Sky Twin</span>
-        <strong className="text-sky-400">{fmt(r.clean_kw, 1)} kW</strong>
+        <span>Weather-Matched Twin</span>
+        <strong className="text-[#F5B942] tabular-nums">{fmt(twin, 1)} kW</strong>
       </div>
+      <div className="flex justify-between gap-4">
+        <span>Gap (Twin &minus; Actual)</span>
+        <strong className="text-rose-300 tabular-nums">
+          {fmt(gap, 1)} kW ({fmt(gapPct, 2)}%)
+        </strong>
+      </div>
+      {r.clear_ref_kw != null && (
+        <div className="flex justify-between gap-4">
+          <span>Clear Ref ({clearRefDate ? day(clearRefDate) : "14 Dec"})</span>
+          <strong className="text-slate-300 tabular-nums">{fmt(r.clear_ref_kw, 1)} kW</strong>
+        </div>
+      )}
       <div className="flex justify-between gap-4">
         <span>Irradiance</span>
-        <strong>{fmt(r.ghi, 0)} W/m²</strong>
+        <strong className="tabular-nums">{fmt(r.ghi, 0)} W/m²</strong>
       </div>
     </div>
   );
@@ -899,8 +915,18 @@ const chartAnim = {
   animationEasing: "ease-out",
 };
 
-export function ForecastChartCard({ daily, plan, forecast, status, hours }) {
+export function ForecastChartCard({
+  daily,
+  plan,
+  forecast,
+  status,
+  hours,
+  clearRefDate,
+  clearRefPeakKw,
+}) {
   const [showPower, setShowPower] = useState(true);
+  const [showFull24h, setShowFull24h] = useState(false);
+  const [showClearRef, setShowClearRef] = useState(true);
   const histTail = (daily || []).slice(-10);
   const fcRows = plan?.rows || [];
   const fcDayMap = Object.fromEntries((forecast?.days || []).map((x) => [x.date, x]));
@@ -1086,46 +1112,195 @@ export function ForecastChartCard({ daily, plan, forecast, status, hours }) {
 
       {/* Digital Twin Power Curve Toggle */}
       <div className="da-divider">
-        <div className="da-subheadrow">
-          <span className="da-subhead">24h digital twin vs. actual inverter output (kW)</span>
-          <button
-            type="button"
-            className="ov2-btn-ghost da-btn-sm"
-            onClick={() => setShowPower((v) => !v)}
-          >
-            {showPower ? "Hide power curve" : "Show power curve"}
-          </button>
-        </div>
-        {showPower && hours.length > 0 && (
-          <KineticChartFrame className="h-[210px] w-full">
-            <ResponsiveContainer>
-              <ComposedChart data={hours} margin={{ top: 8, left: 0, right: 12, bottom: 0 }}>
-                <defs>
-                  <linearGradient id="tabPowerAmber" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#f59e0b" stopOpacity={0.32} />
-                    <stop offset="100%" stopColor="#f59e0b" stopOpacity={0.01} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid stroke="#1e293b" strokeDasharray="3 4" vertical={false} />
-                <XAxis {...axisProps} dataKey="time" minTickGap={26} tickMargin={8} />
-                <YAxis
-                  {...axisProps}
-                  width={68}
-                  tickFormatter={(v) => (v >= 1000 ? `${+(v / 1000).toFixed(1)} MW` : `${v}`)}
-                />
-                <YAxis {...axisProps} yAxisId="ghi" orientation="right" width={46} />
-                <Tooltip
-                  isAnimationActive={false}
-                  cursor={{ stroke: "#f5b942", strokeWidth: 1.4, strokeDasharray: "4 3" }}
-                  content={<DiurnalTooltip />}
-                />
-                <Bar yAxisId="ghi" dataKey="ghi" fill="#38bdf8" opacity={0.16} maxBarSize={16} {...chartAnim} />
-                <Line type="monotone" dataKey="clean_kw" stroke="#38bdf8" strokeWidth={2.2} dot={false} activeDot={{ r: 4, fill: "#38bdf8", stroke: "#0b0d10", strokeWidth: 2 }} {...chartAnim} />
-                <Area type="monotone" dataKey="actual_kw" stroke="#f59e0b" strokeWidth={2.5} fill="url(#tabPowerAmber)" activeDot={{ r: 4, stroke: "#0b0d10", strokeWidth: 2 }} {...chartAnim} />
-              </ComposedChart>
-            </ResponsiveContainer>
-          </KineticChartFrame>
-        )}
+        {(() => {
+          const allHours = Array.isArray(hours) ? hours : [];
+          const daylightHours = allHours
+            .filter((r) => r.time >= "06:30" && r.time <= "18:00")
+            .sort((a, b) => String(a.time).localeCompare(String(b.time)));
+          const plotHours = showFull24h ? allHours : daylightHours.length > 0 ? daylightHours : allHours;
+          const peakRow = plotHours.reduce(
+            (best, r) => (Number(r.clean_kw || 0) > Number(best?.clean_kw || -1) ? r : best),
+            null,
+          );
+          const peakActual = Number(peakRow?.actual_kw || 0);
+          const peakTwin = Number(peakRow?.clean_kw || 0);
+          const peakGap = Math.max(0, peakTwin - peakActual);
+          const peakGapPct = peakTwin > 1 ? (peakGap / peakTwin) * 100 : 0;
+          const hasClearRefCurve = plotHours.some((r) => r.clear_ref_kw != null);
+          const resolvedRefPeak =
+            clearRefPeakKw != null
+              ? Number(clearRefPeakKw)
+              : plotHours.reduce((m, r) => Math.max(m, Number(r.clear_ref_kw || 0)), 0);
+          const clearLabel = clearRefDate ? day(clearRefDate) : "14 Dec";
+
+          return (
+            <>
+              <div className="da-subheadrow flex-wrap gap-2">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="da-subhead">24h digital twin vs. actual meter output (kW)</span>
+                  {peakTwin > 0 && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.06] border border-white/12 px-2.5 py-0.5 text-[11px] font-medium text-slate-200 tabular-nums">
+                      Peak: <strong className="text-[#4DB6AC]">{fmt(peakActual, 0)} kW</strong> &bull; Twin:{" "}
+                      <strong className="text-[#F5B942]">{fmt(peakTwin, 0)} kW</strong> &bull; Soiling gap:{" "}
+                      <strong className="text-rose-300">
+                        {fmt(peakGap, 1)} kW (~{fmt(peakGapPct, 2)}%)
+                      </strong>
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    className={showFull24h ? "ov2-btn-ghost da-btn-sm" : "ov2-btn-primary da-btn-sm"}
+                    onClick={() => setShowFull24h((v) => !v)}
+                  >
+                    {showFull24h ? "Daylight 06:30–18:00" : "Full 24h"}
+                  </button>
+                  {(hasClearRefCurve || resolvedRefPeak > 0) && (
+                    <button
+                      type="button"
+                      className={showClearRef ? "ov2-btn-primary da-btn-sm" : "ov2-btn-ghost da-btn-sm"}
+                      onClick={() => setShowClearRef((v) => !v)}
+                    >
+                      Clear Ref ({clearLabel})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="ov2-btn-ghost da-btn-sm"
+                    onClick={() => setShowPower((v) => !v)}
+                  >
+                    {showPower ? "Hide power curve" : "Show power curve"}
+                  </button>
+                </div>
+              </div>
+
+              {showPower && plotHours.length > 0 && (
+                <>
+                  <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-300 mb-2 mt-1">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="w-4 h-0.5 bg-[#4DB6AC] inline-block rounded" />
+                      Actual ABT Meter (kW)
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="w-4 border-t-2 border-dashed border-[#F5B942] inline-block" />
+                      Weather-Matched Twin (kW)
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="w-3 h-2.5 bg-sky-400/35 border border-sky-400/50 inline-block rounded-sm" />
+                      Irradiance (W/m²)
+                    </span>
+                    {showClearRef && (hasClearRefCurve || resolvedRefPeak > 0) && (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-4 border-t border-dotted border-slate-400 inline-block" />
+                        Clear-Sky Ref ({clearLabel}
+                        {resolvedRefPeak > 0 ? ` · ${fmt(resolvedRefPeak, 0)} kW` : ""})
+                      </span>
+                    )}
+                  </div>
+
+                  <KineticChartFrame className="h-[250px] w-full">
+                    <ResponsiveContainer>
+                      <ComposedChart data={plotHours} margin={{ top: 12, left: 10, right: 16, bottom: 4 }}>
+                        <CartesianGrid stroke="#1e293b" strokeDasharray="3 4" vertical={false} />
+                        <XAxis {...axisProps} dataKey="time" minTickGap={22} tickMargin={8} />
+                        <YAxis
+                          {...axisProps}
+                          width={74}
+                          tickFormatter={(v) => (v >= 1000 ? `${+(v / 1000).toFixed(1)} MW` : `${v}`)}
+                          domain={[0, (dataMax) => Math.max(Number(dataMax || 0) * 1.12, 2200)]}
+                          label={{
+                            value: "Power (kW)",
+                            angle: -90,
+                            position: "insideLeft",
+                            fill: "#94a3b8",
+                            fontSize: 11,
+                            dx: 2,
+                          }}
+                        />
+                        <YAxis
+                          {...axisProps}
+                          yAxisId="ghi"
+                          orientation="right"
+                          width={64}
+                          domain={[0, 3200]}
+                          ticks={[0, 400, 800]}
+                          label={{
+                            value: "Irradiance (W/m²)",
+                            angle: 90,
+                            position: "insideRight",
+                            fill: "#94a3b8",
+                            fontSize: 11,
+                            dx: -4,
+                          }}
+                        />
+                        <Tooltip
+                          isAnimationActive={false}
+                          cursor={{ stroke: "#f5b942", strokeWidth: 1.4, strokeDasharray: "4 3" }}
+                          content={<DiurnalTooltip clearRefDate={clearRefDate} />}
+                        />
+                        <Bar
+                          yAxisId="ghi"
+                          dataKey="ghi"
+                          fill="#38bdf8"
+                          opacity={0.2}
+                          maxBarSize={18}
+                          radius={[3, 3, 0, 0]}
+                          {...chartAnim}
+                        />
+                        {showClearRef && resolvedRefPeak > 0 && (
+                          <ReferenceLine
+                            y={resolvedRefPeak}
+                            stroke="#94a3b8"
+                            strokeDasharray="3 4"
+                            strokeOpacity={0.5}
+                            label={{
+                              value: `Clear Peak (${clearLabel}): ${fmt(resolvedRefPeak, 0)} kW`,
+                              position: "insideTopRight",
+                              fill: "#94a3b8",
+                              fontSize: 10.5,
+                            }}
+                          />
+                        )}
+                        {showClearRef && hasClearRefCurve && (
+                          <Line
+                            type="monotone"
+                            dataKey="clear_ref_kw"
+                            stroke="#94a3b8"
+                            strokeWidth={1.5}
+                            strokeDasharray="3 4"
+                            dot={false}
+                            connectNulls
+                            {...chartAnim}
+                          />
+                        )}
+                        <Line
+                          type="monotone"
+                          dataKey="clean_kw"
+                          stroke="#F5B942"
+                          strokeWidth={2.4}
+                          strokeDasharray="6 4"
+                          dot={false}
+                          activeDot={{ r: 4, fill: "#F5B942", stroke: "#0b0d10", strokeWidth: 2 }}
+                          {...chartAnim}
+                        />
+                        <Line
+                          type="monotone"
+                          dataKey="actual_kw"
+                          stroke="#4DB6AC"
+                          strokeWidth={2.75}
+                          dot={false}
+                          activeDot={{ r: 4.5, fill: "#4DB6AC", stroke: "#0b0d10", strokeWidth: 2 }}
+                          {...chartAnim}
+                        />
+                      </ComposedChart>
+                    </ResponsiveContainer>
+                  </KineticChartFrame>
+                </>
+              )}
+            </>
+          );
+        })()}
       </div>
     </section>
   );

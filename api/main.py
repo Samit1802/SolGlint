@@ -2111,12 +2111,38 @@ def get_site_history(
     conn_p = get_db_conn()
     plant = _get_or_create_plant(conn_p, site_id)
     tag_rows = conn_p.execute(
-        "SELECT date, weather_tag FROM daily_weather_tags WHERE site_id = ?",
+        "SELECT date, weather_tag, export_kwh, peak_kw FROM daily_weather_tags WHERE site_id = ?",
         (site_id,),
     ).fetchall()
     conn_p.close()
     clean_baseline_pr = _plant_effective_pr(plant)
     tag_map = {str(r["date"])[:10]: str(r["weather_tag"]) for r in tag_rows}
+
+    # Pick best recent Clear day (e.g. 2026-12-14) within history window for Clear-Sky Peak Ref
+    clear_candidates = [
+        r
+        for r in tag_rows
+        if str(r["weather_tag"]) == "Clear"
+        and str(r["date"])[:10] >= start_date.strftime("%Y-%m-%d")
+    ]
+    clear_ref_date = None
+    clear_ref_hourly: dict[str, float] = {}
+    clear_ref_peak_kw = None
+    if clear_candidates:
+        best_clear = max(
+            clear_candidates,
+            key=lambda r: (float(r["export_kwh"] or 0.0), str(r["date"])),
+        )
+        clear_ref_date = str(best_clear["date"])[:10]
+        for r in rows:
+            ts_s = str(r["timestamp"])
+            if ts_s[:10] == clear_ref_date:
+                hhmm = ts_s[11:16]
+                val_kw = round(float(r["measured_power_kw"] or 0.0) * system_scale, 2)
+                clear_ref_hourly[hhmm] = val_kw
+                clear_ref_peak_kw = max(clear_ref_peak_kw or 0.0, val_kw)
+        if best_clear["peak_kw"] is not None and float(best_clear["peak_kw"]) > 0:
+            clear_ref_peak_kw = round(float(best_clear["peak_kw"]), 1)
 
     daily = []
     for day_date, agg in daily_buckets.items():
@@ -2174,14 +2200,16 @@ def get_site_history(
         else:
             actual_kw = raw_actual_kw
         lost_kw = round(max(0.0, clean_kw - actual_kw), 2)
+        hhmm = hour_dt.strftime("%H:%M")
         intraday.append(
             {
                 "date": hour_dt.strftime("%Y-%m-%d"),
-                "time": hour_dt.strftime("%H:%M"),
+                "time": hhmm,
                 "clean_kw": clean_kw,
                 "actual_kw": actual_kw,
                 "lost_kw": lost_kw,
                 "ghi": round(agg["ghi_sum"] / cnt, 1),
+                "clear_ref_kw": clear_ref_hourly.get(hhmm),
             }
         )
 
@@ -2199,6 +2227,8 @@ def get_site_history(
         "days": days,
         "system_scale": system_scale,
         "latest_timestamp": latest_row["timestamp"],
+        "clear_ref_date": clear_ref_date,
+        "clear_ref_peak_kw": clear_ref_peak_kw,
         "intraday": intraday,
         "daily": daily,
         "cleaning_events": cleaning_events,
