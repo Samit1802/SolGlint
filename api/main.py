@@ -974,11 +974,19 @@ def _compute_site_status(site_id: str, tariff_inr_per_kwh: float = 6.5, system_s
         else ("Moderate" if (wash_cost_inr > 0 and cumulative_loss_inr >= 0.4 * wash_cost_inr) else "Clean")
     )
 
+    plant_scale = float(plant["system_scale"] or 1.0)
+    plant_ac_kw = float(plant["ac_capacity_kw"] or (5.0 * plant_scale))
+    effective_rated_kw = round(plant_ac_kw * (system_scale / plant_scale), 2)
+    actual_24h_kwh = round(meas_24h_kwh * system_scale, 2)
+    specific_energy_kwh_per_kw = round(actual_24h_kwh / effective_rated_kw, 2) if effective_rated_kw > 0 else 0.0
+
     return {
         "site_id": site_id,
         "site_name": str(plant["site_name"]) if "site_name" in plant.keys() else site_id,
         "city": latest["city"],
         "last_updated": latest["timestamp"],
+        "ac_capacity_kw": effective_rated_kw,
+        "specific_energy_kwh_per_kw": specific_energy_kwh_per_kw,
         "quality_flag": quality_flag,
         "filtered_anomalies_count": filtered_anomalies_count,
         "clean_baseline_pr": round(clean_baseline_pr, 4),
@@ -992,7 +1000,7 @@ def _compute_site_status(site_id: str, tariff_inr_per_kwh: float = 6.5, system_s
         "current_soiling_pct": soiling_pct,
         "soiling_ratio": round(1.0 - current_soiling_loss, 4),
         "last_24h_clean_kwh": round(daily_clean_kwh, 2),
-        "last_24h_actual_kwh": round(meas_24h_kwh * system_scale, 2),
+        "last_24h_actual_kwh": actual_24h_kwh,
         "last_24h_lost_kwh": daily_energy_loss_kwh,
         "daily_revenue_loss_inr": daily_revenue_loss_inr,
         "cumulative_loss_inr": cumulative_loss_inr,

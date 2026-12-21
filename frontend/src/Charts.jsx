@@ -770,8 +770,11 @@ export function OverviewBento({
             <li>
               <span className="ov2-readlist-ic"><Cpu className="w-4 h-4" /></span>
               <span className="ov2-readlist-txt">
-                <b>Inverter fleet</b>
-                <small>3,150 kW AC total</small>
+                <b>Rated capacity</b>
+                <small>
+                  {fmt(s?.ac_capacity_kw || 2520, 0)} kW AC
+                  {s?.specific_energy_kwh_per_kw != null ? ` · ${fmt(s.specific_energy_kwh_per_kw, 2)} kWh/kW` : ""}
+                </small>
               </span>
               <span className="ov2-readlist-val">9 × ASW350K-HT</span>
             </li>

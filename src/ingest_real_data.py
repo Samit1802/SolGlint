@@ -40,11 +40,11 @@ ALTITUDE_M = 231.0
 TILT_DEG = 25.0
 AZIMUTH_DEG = 173.0
 
-DC_CAPACITY_KWP = 3000.0
-AC_CAPACITY_KW = 2520.0  # Portal rating: Capacity: 2520 kW
-SYSTEM_SCALE = 600.0     # Matches frontend 3 MW profile scale (600x base unit)
+DC_CAPACITY_KWP = 3000.0  # Physical PV DC array size (3,000 kWp DC -> 5.0 kWp/unit)
+AC_CAPACITY_KW = 2520.0   # Portal AC/rated capacity (2,520 kW AC -> 4.37 kWh/kW Dec benchmark)
+SYSTEM_SCALE = 600.0      # Matches frontend utility profile scale (600x base unit)
 BASE_DC_KWP = DC_CAPACITY_KWP / SYSTEM_SCALE  # 5.0 kWp DC per unit
-BASE_AC_KW = AC_CAPACITY_KW / SYSTEM_SCALE    # 4.2 kW AC per unit
+BASE_AC_KW = AC_CAPACITY_KW / SYSTEM_SCALE    # 4.2 kW AC inverter rating per unit
 
 SITE_FILES = [
     os.path.join(ROOT_DIR, "data", "raw", "MS_Mehriya_Green_Energy_Private_Limited-site-11-2026.xlsx"),
@@ -73,14 +73,14 @@ def load_abt_main_meter(files: list[str]) -> pd.DataFrame:
 
     # ABT meter exports power as negative Active Power (kW) during solar export
     pwr = pd.to_numeric(raw["Active Power (kW)"], errors="coerce").fillna(0.0)
-    raw["actual_kw"] = (-pwr).clip(lower=0.0, upper=AC_CAPACITY_KW * 1.05)
+    raw["actual_kw"] = pwr.where(pwr >= 0.0, pwr.abs()).where(pwr < 0.0, 0.0).clip(lower=0.0, upper=AC_CAPACITY_KW * 1.05)
     raw["export_kwh_reg"] = pd.to_numeric(raw["Active Energy Export (kWh)"], errors="coerce")
     raw["interval_kwh"] = raw["actual_kw"] * (5.0 / 60.0)
     return raw.set_index("timestamp_ist")
 
 
 def compute_pvlib_clean_twin(df_weather: pd.DataFrame) -> np.ndarray:
-    """Simulate un-derated pvlib 5 kWp DC / 4.2 kW AC base unit clean-sky output."""
+    """Simulate un-derated pvlib 5.0 kWp DC / 4.2 kW AC unit clean-sky output."""
     loc = Location(latitude=LAT, longitude=LON, tz="Asia/Kolkata", altitude=ALTITUDE_M)
     tz_df = pd.DataFrame(
         {
@@ -113,11 +113,12 @@ def main() -> None:
     start_dt = meter_5m.index.min()
     end_dt = meter_5m.index.max()
 
-    # Resample 5-min readings to hourly power (kW) & energy (kWh)
+    # Resample 5-min readings to hourly energy (kWh == mean kW over 1h) so totals match portal reports
+    hourly_kwh = meter_5m["interval_kwh"].resample("1h").sum().fillna(0.0)
     hourly_meter = pd.DataFrame(
         {
-            "actual_kw": meter_5m["actual_kw"].resample("1h").mean().fillna(0.0),
-            "actual_kwh": meter_5m["interval_kwh"].resample("1h").sum().fillna(0.0),
+            "actual_kw": hourly_kwh,
+            "actual_kwh": hourly_kwh,
             "n_samples": meter_5m["actual_kw"].resample("1h").count(),
         }
     )
@@ -128,8 +129,19 @@ def main() -> None:
         start_dt.strftime("%Y-%m-%d"),
         end_dt.strftime("%Y-%m-%d"),
     )
-    clean_base_ac = compute_pvlib_clean_twin(df_weather)
     df_weather = df_weather.copy()
+
+    # Guard against trailing Open-Meteo lag days where GHI was forward-filled to 0
+    loc_cs = Location(latitude=LAT, longitude=LON, tz="Asia/Kolkata", altitude=ALTITUDE_M)
+    cs_all = loc_cs.get_clearsky(df_weather.index.tz_localize("Asia/Kolkata"), model="ineichen", linke_turbidity=2.9)
+    daily_max_ghi = df_weather["shortwave_radiation"].groupby(df_weather.index.date).transform("max")
+    missing_irrad_mask = daily_max_ghi < 50.0
+    if missing_irrad_mask.any():
+        df_weather.loc[missing_irrad_mask, "shortwave_radiation"] = cs_all["ghi"].to_numpy()[missing_irrad_mask]
+        df_weather.loc[missing_irrad_mask, "direct_normal_irradiance"] = cs_all["dni"].to_numpy()[missing_irrad_mask]
+        df_weather.loc[missing_irrad_mask, "diffuse_radiation"] = cs_all["dhi"].to_numpy()[missing_irrad_mask]
+
+    clean_base_ac = compute_pvlib_clean_twin(df_weather)
     df_weather["expected_clean_kw"] = np.where(
         df_weather["shortwave_radiation"] >= 10.0, clean_base_ac, 0.0
     )
@@ -255,20 +267,38 @@ def main() -> None:
     conn.close()
 
     daily_kwh = meter_5m["interval_kwh"].groupby(meter_5m.index.date).sum().round(1)
-    print(f"Weather source: {weather_src}")
+    nov_mask = joined.index < pd.Timestamp("2026-12-01")
+    dec_mask = joined.index >= pd.Timestamp("2026-12-01")
+    nov_kwh = float(joined.loc[nov_mask, "actual_kwh"].sum())
+    dec_kwh = float(joined.loc[dec_mask, "actual_kwh"].sum())
+    nov_clean = float((joined.loc[nov_mask, "expected_clean_kw"] * SYSTEM_SCALE).sum())
+    dec_clean = float((joined.loc[dec_mask, "expected_clean_kw"] * SYSTEM_SCALE).sum())
+    nov_days = int(joined.loc[nov_mask].index.normalize().nunique())
+    dec_days = int(joined.loc[dec_mask].index.normalize().nunique())
+    dec_5m_slice = meter_5m.loc["2026-12-01":]
+    dec_reg_kwh = float(dec_5m_slice["export_kwh_reg"].max() - dec_5m_slice["export_kwh_reg"].min())
+
+    print(f"Weather source: {weather_src} | Rated capacity: {AC_CAPACITY_KW:,.0f} kW AC")
     print(f"Ingested 5-min meter rows: {len(meter_5m):,} ({start_dt} -> {end_dt} IST)")
+    print(f"Peak positive export power (converted from negative ABT export): {meter_5m['actual_kw'].max():,.1f} kW")
     print(f"Stored hourly telemetry rows: {len(rows_to_insert):,} (latest={latest_ts_iso})")
     print(f"Latest real soiling loss: {round(latest_valid_loss * 100.0, 2)}% | Days since wash: {days_since_wash}")
+    print(
+        f"Nov 1-30 ({nov_days}d): sum={nov_kwh:,.1f} kWh | Specific Energy={nov_kwh / nov_days / AC_CAPACITY_KW:.2f} kWh/kW/day | PR={(nov_kwh / nov_clean * 100):.2f}%"
+    )
+    print(
+        f"Dec 1-21 ({dec_days}d): hourly_sum={dec_kwh:,.1f} kWh | register_diff={dec_reg_kwh:,.1f} kWh | Specific Energy={dec_reg_kwh / dec_days / AC_CAPACITY_KW:.2f} kWh/kW/day | PR={(dec_kwh / dec_clean * 100):.2f}%"
+    )
     print("Sample Nov 2026 daily kWh:")
     for d_str in ("2026-11-01", "2026-11-11", "2026-11-25", "2026-11-30"):
         d_key = datetime.strptime(d_str, "%Y-%m-%d").date()
         if d_key in daily_kwh.index:
-            print(f"  {d_str}: {daily_kwh[d_key]:,.1f} kWh")
+            print(f"  {d_str}: {daily_kwh[d_key]:,.1f} kWh ({daily_kwh[d_key] / AC_CAPACITY_KW:.2f} kWh/kW)")
     print("Sample Dec 2026 daily kWh:")
     for d_str in ("2026-12-01", "2026-12-12", "2026-12-18", "2026-12-20", "2026-12-21"):
         d_key = datetime.strptime(d_str, "%Y-%m-%d").date()
         if d_key in daily_kwh.index:
-            print(f"  {d_str}: {daily_kwh[d_key]:,.1f} kWh")
+            print(f"  {d_str}: {daily_kwh[d_key]:,.1f} kWh ({daily_kwh[d_key] / AC_CAPACITY_KW:.2f} kWh/kW)")
 
 
 if __name__ == "__main__":
