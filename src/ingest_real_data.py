@@ -1,0 +1,275 @@
+"""
+Ingest real MS Mehriya Green Energy (Jodhpur) 5-minute ABT_Main Meter exports
+(November & December 2026) into data/soiling_telemetry.db and pair them with
+Open-Meteo weather/irradiance + pvlib Clean-Sky Twin (3,000 kWp DC / 2,520 kW AC).
+
+Usage:
+  python src/ingest_real_data.py
+"""
+from __future__ import annotations
+
+import os
+import sys
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+from pvlib.location import Location
+from pvlib.modelchain import ModelChain
+from pvlib.pvsystem import Array, FixedMount, PVSystem
+from pvlib.temperature import TEMPERATURE_MODEL_PARAMETERS
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+from api.main import (  # noqa: E402
+    _days_since_last_wash,
+    _fetch_historical_open_meteo,
+    _get_or_create_plant,
+    compute_effective_clean_baseline_pr,
+    get_db_conn,
+    init_db,
+)
+
+SITE_ID = "utility_3mw_plant_01"
+CITY = "jodhpur"
+LAT = 26.2389
+LON = 73.0243
+ALTITUDE_M = 231.0
+TILT_DEG = 25.0
+AZIMUTH_DEG = 173.0
+
+DC_CAPACITY_KWP = 3000.0
+AC_CAPACITY_KW = 2520.0  # Portal rating: Capacity: 2520 kW
+SYSTEM_SCALE = 600.0     # Matches frontend 3 MW profile scale (600x base unit)
+BASE_DC_KWP = DC_CAPACITY_KWP / SYSTEM_SCALE  # 5.0 kWp DC per unit
+BASE_AC_KW = AC_CAPACITY_KW / SYSTEM_SCALE    # 4.2 kW AC per unit
+
+SITE_FILES = [
+    os.path.join(ROOT_DIR, "data", "raw", "MS_Mehriya_Green_Energy_Private_Limited-site-11-2026.xlsx"),
+    os.path.join(ROOT_DIR, "data", "raw", "MS_Mehriya_Green_Energy_Private_Limited-site-12-2026.xlsx"),
+]
+
+
+def load_abt_main_meter(files: list[str]) -> pd.DataFrame:
+    """Load 5-minute ABT_Main Meter exports, deduplicate, and parse IST timestamps."""
+    frames = []
+    for path in files:
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Missing export file: {path}")
+        df = pd.read_excel(path, sheet_name="ABT_Main Meter", header=1)
+        frames.append(df)
+
+    raw = pd.concat(frames, ignore_index=True)
+    ts_col = "Timestamp (DD-MM-YYYY HH:MM:SS)"
+    raw["timestamp_ist"] = pd.to_datetime(
+        raw[ts_col].astype(str).str.strip(),
+        format="%d-%m-%Y %H:%M:%S",
+        errors="coerce",
+    )
+    raw = raw.dropna(subset=["timestamp_ist"]).copy()
+    raw = raw.drop_duplicates(subset=["timestamp_ist"], keep="last").sort_values("timestamp_ist")
+
+    # ABT meter exports power as negative Active Power (kW) during solar export
+    pwr = pd.to_numeric(raw["Active Power (kW)"], errors="coerce").fillna(0.0)
+    raw["actual_kw"] = (-pwr).clip(lower=0.0, upper=AC_CAPACITY_KW * 1.05)
+    raw["export_kwh_reg"] = pd.to_numeric(raw["Active Energy Export (kWh)"], errors="coerce")
+    raw["interval_kwh"] = raw["actual_kw"] * (5.0 / 60.0)
+    return raw.set_index("timestamp_ist")
+
+
+def compute_pvlib_clean_twin(df_weather: pd.DataFrame) -> np.ndarray:
+    """Simulate un-derated pvlib 5 kWp DC / 4.2 kW AC base unit clean-sky output."""
+    loc = Location(latitude=LAT, longitude=LON, tz="Asia/Kolkata", altitude=ALTITUDE_M)
+    tz_df = pd.DataFrame(
+        {
+            "ghi": df_weather["shortwave_radiation"].to_numpy(dtype=float),
+            "dni": df_weather["direct_normal_irradiance"].to_numpy(dtype=float),
+            "dhi": df_weather["diffuse_radiation"].to_numpy(dtype=float),
+            "temp_air": df_weather["temperature_2m"].to_numpy(dtype=float),
+            "wind_speed": (df_weather["wind_speed_10m"].to_numpy(dtype=float) / 3.6),
+        },
+        index=df_weather.index.tz_localize("Asia/Kolkata"),
+    )
+    mount = FixedMount(surface_tilt=TILT_DEG, surface_azimuth=AZIMUTH_DEG)
+    array = Array(
+        mount=mount,
+        module_parameters={"pdc0": BASE_DC_KWP, "gamma_pdc": -0.0038},
+        temperature_model_parameters=TEMPERATURE_MODEL_PARAMETERS["sapm"]["open_rack_glass_glass"],
+    )
+    system = PVSystem(
+        arrays=[array],
+        inverter_parameters={"pdc0": BASE_AC_KW, "eta_inv_nom": 0.986},
+    )
+    mc = ModelChain(system, loc, aoi_model="physical", spectral_model="no_loss")
+    mc.run_model(tz_df)
+    return np.nan_to_num(np.clip(mc.results.ac.to_numpy(), 0.0, BASE_AC_KW), nan=0.0)
+
+
+def main() -> None:
+    init_db()
+    meter_5m = load_abt_main_meter(SITE_FILES)
+    start_dt = meter_5m.index.min()
+    end_dt = meter_5m.index.max()
+
+    # Resample 5-min readings to hourly power (kW) & energy (kWh)
+    hourly_meter = pd.DataFrame(
+        {
+            "actual_kw": meter_5m["actual_kw"].resample("1h").mean().fillna(0.0),
+            "actual_kwh": meter_5m["interval_kwh"].resample("1h").sum().fillna(0.0),
+            "n_samples": meter_5m["actual_kw"].resample("1h").count(),
+        }
+    )
+
+    df_weather, weather_src = _fetch_historical_open_meteo(
+        LAT,
+        LON,
+        start_dt.strftime("%Y-%m-%d"),
+        end_dt.strftime("%Y-%m-%d"),
+    )
+    clean_base_ac = compute_pvlib_clean_twin(df_weather)
+    df_weather = df_weather.copy()
+    df_weather["expected_clean_kw"] = np.where(
+        df_weather["shortwave_radiation"] >= 10.0, clean_base_ac, 0.0
+    )
+
+    conn = get_db_conn()
+    plant = _get_or_create_plant(conn, SITE_ID, CITY)
+    base_pr = float(plant["clean_baseline_pr"] or 0.86)
+    comm_year = int(plant["commissioning_year"] or 2026)
+    effective_pr = compute_effective_clean_baseline_pr(base_pr, comm_year)
+    wash_cost_inr = float(plant["wash_cost_inr"] or 15000.0)
+
+    joined = df_weather.join(hourly_meter, how="inner")
+    joined = joined[joined.index <= end_dt].copy()
+
+    # Daily energy-weighted soiling loss across VALID daytime hours (GHI >= 150)
+    joined["date"] = joined.index.date
+    joined["clean_scaled_kw"] = joined["expected_clean_kw"] * SYSTEM_SCALE * effective_pr
+    daily_loss_map: dict = {}
+    last_valid_daily_loss = 0.02
+
+    for day_date, grp in joined.groupby("date"):
+        valid = grp[
+            (grp["shortwave_radiation"] >= 150.0)
+            & (grp["clean_scaled_kw"] > 50.0)
+            & (grp["actual_kw"] >= 0.15 * grp["clean_scaled_kw"])
+        ]
+        if len(valid) >= 3 and valid["clean_scaled_kw"].sum() > 0:
+            ratio = float(valid["actual_kw"].sum() / valid["clean_scaled_kw"].sum())
+            day_loss = float(np.clip(1.0 - ratio, 0.0, 0.50))
+            last_valid_daily_loss = day_loss
+        else:
+            day_loss = last_valid_daily_loss
+        daily_loss_map[day_date] = round(day_loss, 4)
+
+    rows_to_insert = []
+    valid_ratios: list[float] = []
+    latest_ts_iso = end_dt.strftime("%Y-%m-%dT%H:00:00")
+    latest_valid_loss = last_valid_daily_loss
+
+    for ts, r in joined.iterrows():
+        ts_iso = ts.strftime("%Y-%m-%dT%H:%M:%S")
+        ghi = round(float(r["shortwave_radiation"]), 1)
+        clean_unit_kw = round(float(r["expected_clean_kw"]), 4)
+        meas_unit_kw = round(float(r["actual_kw"]) / SYSTEM_SCALE, 4)
+        clean_eff_unit = clean_unit_kw * effective_pr
+
+        if ghi < 150.0 or clean_eff_unit <= 0.05:
+            qflag = "NIGHT_IDLE"
+            est_loss = daily_loss_map.get(ts.date(), latest_valid_loss)
+        elif meas_unit_kw < 0.15 * clean_eff_unit:
+            qflag = "GRID_TRIP_OR_CURTAILMENT"
+            est_loss = daily_loss_map.get(ts.date(), latest_valid_loss)
+        else:
+            ratio = meas_unit_kw / clean_eff_unit
+            if len(valid_ratios) >= 3:
+                med = float(np.median(valid_ratios[-3:]))
+                if ratio < 0.75 * med:
+                    qflag = "CLOUD_TRANSIENT"
+                    est_loss = daily_loss_map.get(ts.date(), latest_valid_loss)
+                else:
+                    qflag = "VALID"
+                    valid_ratios.append(ratio)
+                    est_loss = daily_loss_map.get(ts.date(), round(float(np.clip(1.0 - ratio, 0.0, 0.50)), 4))
+                    latest_valid_loss = est_loss
+            else:
+                qflag = "VALID"
+                valid_ratios.append(ratio)
+                est_loss = daily_loss_map.get(ts.date(), round(float(np.clip(1.0 - ratio, 0.0, 0.50)), 4))
+                latest_valid_loss = est_loss
+
+        pm10_val = round(float(r["pm10"]), 2)
+        pm25_val = round(float(r["pm2_5"]), 2)
+        rows_to_insert.append(
+            (
+                SITE_ID,
+                CITY,
+                ts_iso,
+                meas_unit_kw,
+                clean_unit_kw,
+                ghi,
+                round(float(r["temperature_2m"]), 2),
+                round(float(r["relative_humidity_2m"]), 2),
+                round(float(r["wind_speed_10m"]), 2),
+                round(float(r["precipitation"]), 2),
+                pm10_val,
+                round(max(0.0, pm10_val - pm25_val), 2),
+                est_loss,
+                qflag,
+                wash_cost_inr,
+            )
+        )
+        latest_ts_iso = ts_iso
+
+    conn.execute("DELETE FROM telemetry WHERE site_id = ?", (SITE_ID,))
+    conn.executemany(
+        """
+        INSERT OR REPLACE INTO telemetry (
+            site_id, city, timestamp, measured_power_kw, expected_clean_kw,
+            measured_ghi, ambient_temp_c, relative_humidity_pct, wind_speed_kmh,
+            precipitation_mm, pm10_ugm3, dust_ugm3, estimated_soiling_loss, quality_flag,
+            wash_cost_inr
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        rows_to_insert,
+    )
+    # Clear stale inverter telemetry so it re-seeds cleanly at the new real plant date
+    conn.execute("DELETE FROM inverter_telemetry WHERE site_id = ?", (SITE_ID,))
+
+    days_since_wash = _days_since_last_wash(conn, SITE_ID, latest_ts_iso)
+    conn.execute(
+        """
+        UPDATE plants
+        SET ac_capacity_kw = ?,
+            current_soiling_loss_pct = ?,
+            days_since_last_wash = ?,
+            recalibrate_on_next_clean = 0,
+            updated_at = ?
+        WHERE plant_id = ?
+        """,
+        (AC_CAPACITY_KW, round(latest_valid_loss * 100.0, 2), days_since_wash, latest_ts_iso, SITE_ID),
+    )
+    conn.commit()
+    conn.close()
+
+    daily_kwh = meter_5m["interval_kwh"].groupby(meter_5m.index.date).sum().round(1)
+    print(f"Weather source: {weather_src}")
+    print(f"Ingested 5-min meter rows: {len(meter_5m):,} ({start_dt} -> {end_dt} IST)")
+    print(f"Stored hourly telemetry rows: {len(rows_to_insert):,} (latest={latest_ts_iso})")
+    print(f"Latest real soiling loss: {round(latest_valid_loss * 100.0, 2)}% | Days since wash: {days_since_wash}")
+    print("Sample Nov 2026 daily kWh:")
+    for d_str in ("2026-11-01", "2026-11-11", "2026-11-25", "2026-11-30"):
+        d_key = datetime.strptime(d_str, "%Y-%m-%d").date()
+        if d_key in daily_kwh.index:
+            print(f"  {d_str}: {daily_kwh[d_key]:,.1f} kWh")
+    print("Sample Dec 2026 daily kWh:")
+    for d_str in ("2026-12-01", "2026-12-12", "2026-12-18", "2026-12-20", "2026-12-21"):
+        d_key = datetime.strptime(d_str, "%Y-%m-%d").date()
+        if d_key in daily_kwh.index:
+            print(f"  {d_str}: {daily_kwh[d_key]:,.1f} kWh")
+
+
+if __name__ == "__main__":
+    main()

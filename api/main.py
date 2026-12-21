@@ -78,7 +78,7 @@ SITE_CALIBRATIONS = {
         "inverter_model": "Solplanet ASW350K-HT",
         "inverter_count": 9,
         "inverter_rated_kw": 350.0,
-        "ac_capacity_kw": 3150.0,  # 9 x 350 kW AC nameplate
+        "ac_capacity_kw": 2520.0,  # 2,520 kW AC portal rating (3,000 kWp DC)
         "representative_inverter_sn": "DR035015U2610272",
         "mppt_strings": 10,
         "dc_bus_max_v": 1500.0,
@@ -1658,7 +1658,7 @@ def update_plant_wash_cost(
 ):
     _require_plant_access(plant_id, current_user["id"])
     conn = get_db_conn()
-    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    now_iso = datetime.now().isoformat(timespec="seconds")
     conn.execute(
         "UPDATE plants SET wash_cost_inr = ?, updated_at = ? WHERE plant_id = ?",
         (float(req.wash_cost_inr), now_iso, plant_id),
