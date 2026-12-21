@@ -156,25 +156,72 @@ def main() -> None:
     joined = df_weather.join(hourly_meter, how="inner")
     joined = joined[joined.index <= end_dt].copy()
 
+    # Clear stale test wash logs so only real baseline wash (2026-10-25) anchors the series
+    conn.execute("DELETE FROM cleaning_events WHERE site_id = ? AND notes LIKE '%Manual water rinse%'", (SITE_ID,))
+
     # Daily energy-weighted soiling loss across VALID daytime hours (GHI >= 150)
+    # Filter overcast/low-irradiance days, smooth via 5-day rolling median + EWM,
+    # and enforce a monotonic non-decreasing trend between wash/rain events (> 2 mm).
     joined["date"] = joined.index.date
     joined["clean_scaled_kw"] = joined["expected_clean_kw"] * SYSTEM_SCALE * effective_pr
-    daily_loss_map: dict = {}
-    last_valid_daily_loss = 0.02
 
+    daily_records = []
     for day_date, grp in joined.groupby("date"):
         valid = grp[
             (grp["shortwave_radiation"] >= 150.0)
             & (grp["clean_scaled_kw"] > 50.0)
             & (grp["actual_kw"] >= 0.15 * grp["clean_scaled_kw"])
         ]
-        if len(valid) >= 3 and valid["clean_scaled_kw"].sum() > 0:
-            ratio = float(valid["actual_kw"].sum() / valid["clean_scaled_kw"].sum())
-            day_loss = float(np.clip(1.0 - ratio, 0.0, 0.50))
-            last_valid_daily_loss = day_loss
+        n_valid = int(len(valid))
+        max_ghi = float(grp["shortwave_radiation"].max())
+        v_act = float(valid["actual_kw"].sum())
+        v_clean = float(valid["clean_scaled_kw"].sum())
+        rain_mm = float(grp["precipitation"].sum())
+        pm10_mean = float(grp["pm10"].mean())
+        raw_loss = float(np.clip(1.0 - (v_act / v_clean), 0.0, 0.50)) if v_clean > 0 else np.nan
+        daily_records.append(
+            {
+                "date": day_date,
+                "n_valid": n_valid,
+                "max_ghi": max_ghi,
+                "v_clean": v_clean,
+                "rain": rain_mm,
+                "pm10": pm10_mean,
+                "raw_loss": raw_loss,
+            }
+        )
+
+    daily_df = pd.DataFrame(daily_records).sort_values("date").reset_index(drop=True)
+    daily_df["p90_clean"] = daily_df["v_clean"].rolling(15, min_periods=1, center=True).quantile(0.9)
+    daily_df["clear_ok"] = (
+        (daily_df["n_valid"] >= 6)
+        & (daily_df["max_ghi"] >= 605.0)
+        & (daily_df["v_clean"] >= 0.90 * daily_df["p90_clean"])
+    )
+    daily_df["clean_obs"] = np.where(daily_df["clear_ok"], daily_df["raw_loss"], np.nan)
+    daily_df["med5"] = daily_df["clean_obs"].rolling(5, min_periods=1).median().ffill().fillna(0.01)
+    daily_df["ewm5"] = daily_df["med5"].ewm(alpha=0.35, adjust=False).mean()
+
+    daily_loss_map: dict = {}
+    raw_loss_map: dict = {}
+    clear_ok_map: dict = {}
+    cur_loss = float(daily_df["med5"].iloc[0]) if len(daily_df) else 0.01
+    last_valid_daily_loss = cur_loss
+
+    for _, dr in daily_df.iterrows():
+        if dr["rain"] >= 2.0:
+            cur_loss = 0.002
+        elif cur_loss - float(dr["med5"]) > 0.05:
+            # Sustained 5-day rolling median recovery (> 5 pts) indicates an unlogged cleaning
+            cur_loss = max(0.002, float(dr["ewm5"]))
         else:
-            day_loss = last_valid_daily_loss
-        daily_loss_map[day_date] = round(day_loss, 4)
+            pm_drift = 0.0012 if dr["pm10"] >= 45.0 else 0.0008
+            cur_loss = min(0.50, max(cur_loss + pm_drift, float(dr["ewm5"])))
+        d_key = dr["date"]
+        daily_loss_map[d_key] = round(cur_loss, 4)
+        raw_loss_map[d_key] = None if pd.isna(dr["raw_loss"]) else round(float(dr["raw_loss"]) * 100.0, 2)
+        clear_ok_map[d_key] = bool(dr["clear_ok"])
+        last_valid_daily_loss = round(cur_loss, 4)
 
     rows_to_insert = []
     valid_ratios: list[float] = []
@@ -289,6 +336,12 @@ def main() -> None:
     print(
         f"Dec 1-21 ({dec_days}d): hourly_sum={dec_kwh:,.1f} kWh | register_diff={dec_reg_kwh:,.1f} kWh | Specific Energy={dec_reg_kwh / dec_days / AC_CAPACITY_KW:.2f} kWh/kW/day | PR={(dec_kwh / dec_clean * 100):.2f}%"
     )
+    print("Dec 13-21 raw vs smoothed soiling (%):")
+    for _, dr in daily_df[daily_df["date"] >= datetime(2026, 12, 13).date()].iterrows():
+        dk = dr["date"]
+        print(
+            f"  {dk}: clear_ok={clear_ok_map[dk]} raw={raw_loss_map[dk]}% -> smoothed={round(daily_loss_map[dk] * 100.0, 2)}%"
+        )
     print("Sample Nov 2026 daily kWh:")
     for d_str in ("2026-11-01", "2026-11-11", "2026-11-25", "2026-11-30"):
         d_key = datetime.strptime(d_str, "%Y-%m-%d").date()

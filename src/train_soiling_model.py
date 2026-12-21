@@ -563,31 +563,38 @@ def predict_14_days(current_loss_pct: float, days_since_wash: int, forecast_df: 
             continue
 
         since += 1
-        # Keep the probe loss inside the dense HSU training regime [0, 3%] so
-        # out-of-distribution starting losses (>10%) still receive physical
-        # weather-driven daily dust increments instead of negative mean-reversion.
-        probe_loss = float(min(loss, 3.0))
+        # Probe at current_soiling_loss_pct=0.0 (fresh incremental deposition regime)
+        # so high starting losses or training-set mean-reversion never zero out dry-day
+        # dust buildup; floor at physical HSU dry deposition on calm/dew mornings.
+        probe_loss = 0.0
+        pm10_val = float(day_row["pm10_ugm3"])
+        pm25_val = float(day_row["pm2_5_ugm3"])
+        hum_val = float(day_row["humidity_pct"])
         step_df = pd.DataFrame(
             [
                 {
                     "current_soiling_loss_pct": probe_loss,
                     "days_since_last_wash": since,
-                    "pm10_ugm3": float(day_row["pm10_ugm3"]),
-                    "pm2_5_ugm3": float(day_row["pm2_5_ugm3"]),
+                    "pm10_ugm3": pm10_val,
+                    "pm2_5_ugm3": pm25_val,
                     "rain_mm": rain_mm,
                     "wind_speed_kmh": float(day_row["wind_speed_kmh"]),
-                    "humidity_pct": float(day_row["humidity_pct"]),
+                    "humidity_pct": hum_val,
                     "horizon_day": 1,
                 }
             ]
         )[CONTRACT_COLUMNS]
 
         if features_step is not None and inner_reg is not None:
-            daily_delta = float(inner_reg.predict(features_step.transform(step_df))[0])
+            xgb_delta = float(inner_reg.predict(features_step.transform(step_df))[0])
         else:
-            daily_delta = float(pipeline.predict(step_df)[0]) - probe_loss
+            xgb_delta = float(pipeline.predict(step_df)[0]) - probe_loss
 
-        loss = min(60.0, loss + max(0.02, daily_delta))
+        dew_mult = 1.25 if hum_val >= 75.0 else 1.0
+        hsu_baseline_delta = (0.0008 * pm10_val + 0.0011 * pm25_val) * dew_mult
+        daily_delta = max(xgb_delta, hsu_baseline_delta, 0.06)
+
+        loss = min(60.0, loss + daily_delta)
         curve[i] = loss
 
     return np.clip(curve, LOSS_MIN, 60.0)

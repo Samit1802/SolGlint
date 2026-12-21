@@ -1308,12 +1308,14 @@ def _generate_14d_projection(site_id: str, horizon_days: int = 14, system_scale:
     if xgb_curve is not None:
         for idx, (dt, row) in enumerate(daily_future.iloc[:horizon_days].iterrows()):
             loss = float(xgb_curve[idx]) / 100.0
+            prev_loss = current_loss if idx == 0 else float(xgb_curve[idx - 1]) / 100.0
             rain_wash = bool(row["precip_mm"] >= 2.0)
             lost_kwh = row["clean_kwh"] * max(0.0, loss - 0.002)
             forecast_days.append(
                 {
                     "date": dt.strftime("%Y-%m-%d"),
                     "predicted_soiling_pct": round(loss * 100, 2),
+                    "predicted_daily_delta_pct": round((loss - prev_loss) * 100, 3),
                     "expected_clean_kwh": round(float(row["clean_kwh"]), 2),
                     "predicted_lost_kwh": round(float(max(0.0, lost_kwh)), 2),
                     "forecast_rain_mm": round(float(row["precip_mm"]), 1),
