@@ -42,6 +42,7 @@ function buildRateLabel(built, days) {
 function WeatherTooltip({ active, payload }) {
   if (!active || !payload?.length) return null;
   const r = payload[0].payload;
+  const hasDelta = r.delta_soiling != null && Number.isFinite(r.delta_soiling);
   return (
     <div className="tip da-tip">
       <b>{day(r.date, true)}</b>
@@ -49,9 +50,18 @@ function WeatherTooltip({ active, payload }) {
         <span>Soiling</span>
         <strong>{fmt(r.soiling_pct, 2)}%</strong>
       </div>
+      {hasDelta && (
+        <div className="flex justify-between gap-4">
+          <span>&Delta;Soiling</span>
+          <strong>
+            {r.delta_soiling >= 0 ? "+" : ""}
+            {fmt(r.delta_soiling, 2)}%/d
+          </strong>
+        </div>
+      )}
       <div className="flex justify-between gap-4">
         <span>PM10</span>
-        <strong>{fmt(r.avg_pm10, 1)} µg/m³</strong>
+        <strong>{fmt(r.avg_pm10, 1)} &mu;g/m&sup3;</strong>
       </div>
       <div className="flex justify-between gap-4">
         <span>Rain</span>
@@ -64,7 +74,7 @@ function WeatherTooltip({ active, payload }) {
 export function WeatherCorrelationCard({ history }) {
   const rows = useMemo(() => {
     const daily = Array.isArray(history?.daily) ? history.daily : [];
-    return daily
+    const base = daily
       .map((d) => ({
         date: d.date,
         soiling_pct: Number(d.soiling_pct),
@@ -72,19 +82,29 @@ export function WeatherCorrelationCard({ history }) {
         rain_mm: Number(d.rain_mm || 0),
       }))
       .filter((d) => Number.isFinite(d.soiling_pct));
+    return base.map((d, i) => ({
+      ...d,
+      delta_soiling: i === 0 ? null : d.soiling_pct - base[i - 1].soiling_pct,
+    }));
   }, [history]);
 
   const stats = useMemo(() => {
-    const pm = rows.map((r) => r.avg_pm10);
     const rain = rows.map((r) => r.rain_mm);
     const soil = rows.map((r) => r.soiling_pct);
-    const pmCorr = pearson(pm, soil);
-    const rainCorr = pearson(rain, soil);
+    const deltaPairs = rows.slice(1);
+    const deltaSoil = deltaPairs.map((r) => r.delta_soiling);
+    const deltaPm = deltaPairs.map((r) => r.avg_pm10);
+    const deltaRain = deltaPairs.map((r) => r.rain_mm);
+
+    const pmCorr = pearson(deltaPm, deltaSoil);
+    const rainCorr = pearson(deltaRain, deltaSoil);
     const totalRain = rain.reduce((s, v) => s + v, 0);
     const maxRain = rain.length ? Math.max(...rain) : 0;
+    const spanDays = Math.max(1, soil.length - 1);
     const built = soil.length > 1 ? soil[soil.length - 1] - soil[0] : NaN;
-    const rate = buildRateLabel(built, Math.max(1, soil.length - 1));
-    return { pmCorr, rainCorr, totalRain, maxRain, rate };
+    const netRate = Number.isFinite(built) && soil.length > 1 ? built / spanDays : null;
+    const rate = buildRateLabel(built, spanDays);
+    return { pmCorr, rainCorr, totalRain, maxRain, rate, netRate };
   }, [rows]);
 
   const hasData = rows.length > 2;
@@ -92,12 +112,18 @@ export function WeatherCorrelationCard({ history }) {
     stats.pmCorr == null
       ? "—"
       : `${stats.pmCorr >= 0 ? "+" : ""}${stats.pmCorr.toFixed(2)}`;
+  const isNegativeTrend = stats.netRate != null && stats.netRate < 0;
+  const trendLabel = isNegativeTrend ? `Net trend ${stats.rate}` : `Build rate ${stats.rate}`;
+  const trendPillCls = isNegativeTrend ? "ov2-pill ov2-pill-calm" : "ov2-pill ov2-pill-amber";
+
   const verdict =
-    stats.rainCorr != null && stats.rainCorr < -0.25
-      ? "Rain days visibly knocked soiling down — the weather is doing part of the washing."
-      : stats.pmCorr != null && stats.pmCorr > 0.45
-        ? "Dust build tracks airborne PM10 closely — this is wind-blown deposition, not sensor drift."
-        : "Build-up is steady across the window; neither PM10 spikes nor rain dominate the signal yet.";
+    stats.rainCorr != null && stats.rainCorr < -0.25 && stats.totalRain > 0
+      ? "Rain days visibly knocked soiling down — natural wash-off is doing part of the cleaning."
+      : isNegativeTrend
+        ? "Apparent soiling dropped across this window despite minimal rain — reflecting an array wash recovery or improved atmospheric clarity / lower haze rather than wind-blown deposition."
+        : stats.pmCorr != null && stats.pmCorr > 0.45
+          ? "Daily ΔSoiling deposition tracks airborne PM10 closely — rising loss reflects wind-blown particle settling."
+          : "Dust accumulation is steady across the window; neither PM10 spikes nor rain wash dominate daily ΔSoiling.";
 
   return (
     <section className="da-card da-panel ov2-rise" style={{ animationDelay: "240ms" }}>
@@ -110,27 +136,27 @@ export function WeatherCorrelationCard({ history }) {
             Why is soiling building?
           </h2>
           <p className="da-card-sub">
-            Daily soiling vs airborne dust (PM10) and rain over the last {rows.length || 0} days
+            PM10 &harr; &Delta;Soiling rate vs cumulative soiling and rain over the last {rows.length || 0} days
           </p>
         </div>
-        <span className="ov2-pill ov2-pill-amber">
+        <span className={trendPillCls}>
           <i aria-hidden="true" />
-          Build rate {stats.rate}
+          {trendLabel}
         </span>
       </div>
 
       <div className="an-stats" aria-label="Weather correlation statistics">
         <div className="an-stat">
-          <span className="an-stat-label">PM10 → soiling</span>
+          <span className="an-stat-label">PM10 &harr; &Delta;Soiling</span>
           <span className="an-stat-val">{pmText}</span>
-          <span className="an-stat-note">correlation coefficient</span>
+          <span className="an-stat-note">corr. w/ daily deposition rate</span>
         </div>
         <div className="an-stat">
-          <span className="an-stat-label">Rain → soiling</span>
+          <span className="an-stat-label">Rain &harr; &Delta;Soiling</span>
           <span className="an-stat-val">
-            {stats.rainCorr == null ? "—" : stats.rainCorr.toFixed(2)}
+            {stats.rainCorr == null ? "—" : `${stats.rainCorr >= 0 ? "+" : ""}${stats.rainCorr.toFixed(2)}`}
           </span>
-          <span className="an-stat-note">negative = rain cleans</span>
+          <span className="an-stat-note">negative = rain wash-off</span>
         </div>
         <div className="an-stat">
           <span className="an-stat-label">Rain in window</span>
@@ -140,51 +166,98 @@ export function WeatherCorrelationCard({ history }) {
       </div>
 
       {hasData ? (
-        <KineticChartFrame className="h-[240px] w-full">
-          <ResponsiveContainer>
-            <ComposedChart data={rows} margin={{ top: 10, left: 0, right: 6, bottom: 4 }}>
-              <defs>
-                <linearGradient id="anSoilGold" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#f59e0b" stopOpacity={0.3} />
-                  <stop offset="100%" stopColor="#f59e0b" stopOpacity={0.02} />
-                </linearGradient>
-              </defs>
-              <CartesianGrid stroke="#1e293b" strokeDasharray="3 4" vertical={false} />
-              <XAxis {...axisProps} dataKey="date" tickFormatter={(d) => day(d)} minTickGap={26} tickMargin={8} />
-              <YAxis {...axisProps} yAxisId="soil" width={46} tickFormatter={(v) => `${v}%`} domain={[0, "auto"]} />
-              <YAxis {...axisProps} yAxisId="pm" orientation="right" width={40} tickFormatter={(v) => `${v}`} domain={[0, "auto"]} />
-              <Tooltip
-                isAnimationActive={false}
-                cursor={{ stroke: "#f5b942", strokeWidth: 1.4, strokeDasharray: "4 3" }}
-                content={<WeatherTooltip />}
-              />
-              <Bar yAxisId="soil" dataKey="rain_mm" fill="#38bdf8" opacity={0.55} maxBarSize={18} {...chartAnim} />
-              <Area
-                yAxisId="soil"
-                type="monotone"
-                dataKey="soiling_pct"
-                stroke="#f59e0b"
-                strokeWidth={2.6}
-                fill="url(#anSoilGold)"
-                dot={false}
-                activeDot={{ r: 5, fill: "#f59e0b", stroke: "#0b0d10", strokeWidth: 2 }}
-                {...chartAnim}
-              />
-              <Area
-                yAxisId="pm"
-                type="monotone"
-                dataKey="avg_pm10"
-                stroke="#2dd4bf"
-                strokeWidth={1.8}
-                strokeDasharray="5 4"
-                fill="none"
-                dot={false}
-                activeDot={{ r: 4.5, fill: "#2dd4bf", stroke: "#0b0d10", strokeWidth: 2 }}
-                {...chartAnim}
-              />
-            </ComposedChart>
-          </ResponsiveContainer>
-        </KineticChartFrame>
+        <>
+          <KineticChartFrame className="h-[250px] w-full">
+            <ResponsiveContainer>
+              <ComposedChart data={rows} margin={{ top: 12, left: 6, right: 12, bottom: 4 }}>
+                <defs>
+                  <linearGradient id="anSoilGold" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#f59e0b" stopOpacity={0.3} />
+                    <stop offset="100%" stopColor="#f59e0b" stopOpacity={0.02} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid stroke="#1e293b" strokeDasharray="3 4" vertical={false} />
+                <XAxis {...axisProps} dataKey="date" tickFormatter={(d) => day(d)} minTickGap={26} tickMargin={8} />
+                <YAxis
+                  {...axisProps}
+                  yAxisId="soil"
+                  width={56}
+                  tickFormatter={(v) => `${v}%`}
+                  domain={[0, "auto"]}
+                  label={{
+                    value: "Soiling (%)",
+                    angle: -90,
+                    position: "insideLeft",
+                    fill: "#f59e0b",
+                    fontSize: 11,
+                    fontWeight: 700,
+                    offset: 6,
+                  }}
+                />
+                <YAxis
+                  {...axisProps}
+                  yAxisId="pm"
+                  orientation="right"
+                  width={58}
+                  tickFormatter={(v) => `${v}`}
+                  domain={[0, "auto"]}
+                  label={{
+                    value: "PM10 (µg/m³)",
+                    angle: 90,
+                    position: "insideRight",
+                    fill: "#2dd4bf",
+                    fontSize: 11,
+                    fontWeight: 700,
+                    offset: 6,
+                  }}
+                />
+                <Tooltip
+                  isAnimationActive={false}
+                  cursor={{ stroke: "#f5b942", strokeWidth: 1.4, strokeDasharray: "4 3" }}
+                  content={<WeatherTooltip />}
+                />
+                <Bar yAxisId="soil" dataKey="rain_mm" fill="#38bdf8" opacity={0.55} maxBarSize={18} {...chartAnim} />
+                <Area
+                  yAxisId="soil"
+                  type="monotone"
+                  dataKey="soiling_pct"
+                  stroke="#f59e0b"
+                  strokeWidth={2.6}
+                  fill="url(#anSoilGold)"
+                  dot={false}
+                  activeDot={{ r: 5, fill: "#f59e0b", stroke: "#0b0d10", strokeWidth: 2 }}
+                  {...chartAnim}
+                />
+                <Area
+                  yAxisId="pm"
+                  type="monotone"
+                  dataKey="avg_pm10"
+                  stroke="#2dd4bf"
+                  strokeWidth={1.8}
+                  strokeDasharray="5 4"
+                  fill="none"
+                  dot={false}
+                  activeDot={{ r: 4.5, fill: "#2dd4bf", stroke: "#0b0d10", strokeWidth: 2 }}
+                  {...chartAnim}
+                />
+              </ComposedChart>
+            </ResponsiveContainer>
+          </KineticChartFrame>
+          <div className="an-legend" aria-label="Chart legend">
+            <span>
+              <svg width="20" height="8" aria-hidden="true">
+                <line x1="0" y1="4" x2="20" y2="4" stroke="#f59e0b" strokeWidth="2.6" />
+              </svg>
+              Soiling (%)
+            </span>
+            <span>
+              <svg width="20" height="8" aria-hidden="true">
+                <line x1="0" y1="4" x2="20" y2="4" stroke="#2dd4bf" strokeWidth="2" strokeDasharray="4 3" />
+              </svg>
+              PM10 (&mu;g/m&sup3;)
+            </span>
+          </div>
+        </>
       ) : (
         <p className="da-empty">Not enough daily history yet — sync telemetry to build the correlation view.</p>
       )}
